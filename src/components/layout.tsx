@@ -12,6 +12,7 @@ import {
 import { cn } from "@/lib/cn";
 import { BrandMark, FullLogo } from "@/components/logo";
 import { NotificationsButton } from "@/components/notifications";
+import { UpdateNotice } from "@/components/update-notice";
 import { UserMenu } from "@/components/user-menu";
 import { DbStatusBadge } from "@/components/db-status";
 
@@ -181,7 +182,7 @@ function NavList({
   );
 }
 
-export function TopBar() {
+export function TopBar({ active }: { active?: NavKey }) {
   return (
     <header className="flex h-[60px] shrink-0 items-center gap-2.5 border-b border-[#e3e9f2] bg-white px-4 sm:gap-3 sm:px-6">
       <BrandMark size={40} />
@@ -193,7 +194,8 @@ export function TopBar() {
           Student Attendance System (MVP)
         </p>
       </div>
-      <div className="ml-auto flex items-center gap-2.5 sm:gap-3">
+      <div className="ml-auto flex items-center gap-2 sm:gap-3">
+        <UpdateNotice role="teacher" variant="pill" autoOpen={active !== "scanner"} />
         <DbStatusBadge />
         <NotificationsButton />
         <UserMenu />
@@ -213,7 +215,7 @@ export function AppShell({
 }) {
   return (
     <div className="flex min-h-screen flex-col bg-[#eaf1f8]">
-      <TopBar />
+      <TopBar active={active} />
       {/* mobile nav */}
       <div className="border-b border-[#e3e9f2] bg-white px-3 py-2 lg:hidden">
         <NavList active={active} orientation="horizontal" />

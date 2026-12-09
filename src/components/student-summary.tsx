@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Avatar, Card, CardTitle, Modal, UIButton } from "@/components/ui";
 import { BrandMark } from "@/components/logo";
+import { UpdateNotice } from "@/components/update-notice";
 import {
   AlertCircleIcon,
   CheckCircleIcon,
@@ -203,13 +204,7 @@ export function StudentSummaryShell({
         <main className="min-w-0 flex-1 px-4 py-5 sm:px-2 lg:px-1 lg:py-0">
           {/* topbar โปรไฟล์ */}
           <div className="mb-4 flex items-center justify-end gap-2.5">
-            <span className="relative rounded-full p-1 text-[#5b6b82]">
-              <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-[#c62828]" />
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} className="h-5 w-5" aria-hidden="true">
-                <path d="M6 9.5a6 6 0 0 1 12 0c0 5 2 6.5 2 6.5H4s2-1.5 2-6.5" />
-                <path d="M10 20a2.2 2.2 0 0 0 4 0" />
-              </svg>
-            </span>
+            <UpdateNotice role="student" variant="bell" autoOpen={active !== "scan"} />
             {identity.photo ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img src={identity.photo} alt={identity.name} className="h-9 w-9 rounded-full border border-[#e4eaf3] object-cover" />
