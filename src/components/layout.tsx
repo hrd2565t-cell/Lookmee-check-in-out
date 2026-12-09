@@ -12,6 +12,7 @@ import {
 import { cn } from "@/lib/cn";
 import { BrandMark, FullLogo } from "@/components/logo";
 import { NotificationsButton } from "@/components/notifications";
+import { PwaInstallButton } from "@/components/pwa-install";
 import { UpdateNotice } from "@/components/update-notice";
 import { UserMenu } from "@/components/user-menu";
 import { DbStatusBadge } from "@/components/db-status";
@@ -195,6 +196,7 @@ export function TopBar({ active }: { active?: NavKey }) {
         </p>
       </div>
       <div className="ml-auto flex items-center gap-2 sm:gap-3">
+        <PwaInstallButton variant="pill" />
         <UpdateNotice role="teacher" variant="pill" autoOpen={active !== "scanner"} />
         <DbStatusBadge />
         <NotificationsButton />

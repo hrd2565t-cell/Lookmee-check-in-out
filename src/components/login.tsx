@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Card, UIButton } from "@/components/ui";
 import { BrandMark } from "@/components/logo";
+import { PwaInstallButton } from "@/components/pwa-install";
 import { InAppBrowserNotice, detectInAppBrowser, openInExternalBrowser } from "@/lib/in-app-browser";
 import { CameraSwitchIcon, EyeIcon, EyeOffIcon, RefreshIcon } from "@/components/icons";
 import { isSupabaseConfigured, supabase } from "@/lib/supabase/client";
@@ -810,6 +811,7 @@ export function LoginForm() {
         ))}
       </div>
       {tab === "teacher" ? <TeacherForm /> : <StudentForm />}
+      <PwaInstallButton variant="card" className="mt-4" />
     </div>
   );
 }

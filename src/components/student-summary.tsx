@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Avatar, Card, CardTitle, Modal, UIButton } from "@/components/ui";
 import { BrandMark } from "@/components/logo";
+import { PwaInstallButton } from "@/components/pwa-install";
 import { UpdateNotice } from "@/components/update-notice";
 import {
   AlertCircleIcon,
@@ -204,6 +205,7 @@ export function StudentSummaryShell({
         <main className="min-w-0 flex-1 px-4 py-5 sm:px-2 lg:px-1 lg:py-0">
           {/* topbar โปรไฟล์ */}
           <div className="mb-4 flex items-center justify-end gap-2.5">
+            <PwaInstallButton variant="pill" />
             <UpdateNotice role="student" variant="bell" autoOpen={active !== "scan"} />
             {identity.photo ? (
               // eslint-disable-next-line @next/next/no-img-element
