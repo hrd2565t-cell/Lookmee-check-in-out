@@ -299,9 +299,54 @@ export async function verifyStudentSession(token?: string): Promise<StudentIdent
 
 export async function fetchMyHistory(code: string, month?: string): Promise<MyHistory | null> {
   try {
-    const { data, error } = await supabase.rpc("my_history", month ? { p_code: code, p_month: month } : { p_code: code });
+    const { data, error } = await supabase.rpc("my_history", {
+      p_code: code,
+      p_month: month ?? null,
+    });
     if (error || !data) return null;
     return data as MyHistory;
+  } catch {
+    return null;
+  }
+}
+
+/** ดึงประวัติการเข้าเรียนและใบลาสะสมทั้งภาคเรียน (ไม่จำกัดเฉพาะเดือนปัจจุบัน) */
+export async function fetchMyTermHistory(
+  code: string,
+  from: string,
+  to: string,
+): Promise<MyHistory | null> {
+  try {
+    const [rangeRes, histRes] = await Promise.all([
+      supabase.rpc("attendance_in_range", {
+        p_code: code,
+        p_from: from,
+        p_to: to,
+      }),
+      supabase.rpc("my_history", {
+        p_code: code,
+        p_month: null,
+      }),
+    ]);
+
+    const rawHist = !histRes.error && histRes.data ? (histRes.data as MyHistory) : null;
+    if (rangeRes.error && !rawHist) return null;
+
+    const attendance: MyHistory["attendance"] = Array.isArray(rangeRes.data)
+      ? (rangeRes.data as Array<{ d: string; status: string }>).map((r) => ({
+          date: r.d,
+          check_in_at: null,
+          status: r.status,
+          period_no: null,
+          grp: "",
+        }))
+      : (rawHist?.attendance ?? []).filter((a) => a.date >= from && a.date <= to);
+
+    const leaves: MyHistory["leaves"] = (rawHist?.leaves ?? []).filter(
+      (l) => l.date_from <= to && l.date_to >= from,
+    );
+
+    return { attendance, leaves };
   } catch {
     return null;
   }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AppShell } from "@/components/layout";
 import {
   ChevronDownIcon,
@@ -64,6 +64,7 @@ import {
 import { cn } from "@/lib/cn";
 import { fetchPendingDisputes, resolveDispute, type StudentDispute } from "@/lib/disputes";
 import { playSuccessChime } from "@/lib/sound";
+import { defaultThaiTerm, fetchTerms, type SchoolTerm } from "@/lib/terms";
 
 /* ---------- CSV export (เปิดใน Excel ได้, รองรับภาษาไทย) ---------- */
 function downloadReportsCsv(filename: string, rows: ReportRow[]) {
@@ -319,12 +320,35 @@ export default function ReportsPage() {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`;
   })();
-  const [rangeFrom, setRangeFrom] = useState(monthStart);
+  const [currentTerm, setCurrentTerm] = useState<SchoolTerm>(() => defaultThaiTerm());
+  const [rangeFrom, setRangeFrom] = useState(() => defaultThaiTerm().startsOn);
   const [rangeTo, setRangeTo] = useState(dbToday());
+  const rangeFromEditedRef = useRef(false);
   const [rangeRows, setRangeRows] = useState<RangeSummaryRow[] | null>(null);
   const [rangeBusy, setRangeBusy] = useState(false);
   const [rangeNotice, setRangeNotice] = useState("");
   const [rangeSortBy, setRangeSortBy] = useState<"number" | "code" | "name">("number");
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const terms = await fetchTerms();
+      const found = terms?.find((t) => t.isCurrent) ?? null;
+      if (cancelled || !found) return;
+      setCurrentTerm(found);
+      if (!rangeFromEditedRef.current) {
+        setRangeFrom(found.startsOn);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    setRangeRows(null);
+    setRangeNotice("");
+  }, [group]);
 
   const sortedRangeRows = useMemo(() => {
     if (!rangeRows) return null;
@@ -1802,13 +1826,51 @@ export default function ReportsPage() {
             <p className="mb-2 text-[12.5px] text-[#5b6b82]">
               รวมยอดมา/สาย/กิจกรรม/ขาดรายคนของห้อง {group} — ใช้ส่งฝ่ายวิชาการหรือเก็บเป็นหลักฐาน
             </p>
+            <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
+              <span className="text-[12px] font-medium text-[#5b6b82]">เลือกช่วงด่วน:</span>
+              <button
+                type="button"
+                onClick={() => {
+                  rangeFromEditedRef.current = true;
+                  setRangeFrom(currentTerm.startsOn);
+                  setRangeTo(dbToday());
+                }}
+                className={cn(
+                  "rounded-md border px-2.5 py-1 text-[12px] font-semibold transition-colors",
+                  rangeFrom === currentTerm.startsOn
+                    ? "border-[#16233a] bg-[#16233a] text-white"
+                    : "border-[#d8e0ec] bg-white text-[#16233a] hover:bg-[#f1f5fa]",
+                )}
+              >
+                ทั้งภาคเรียนนี้ ({currentTerm.name})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  rangeFromEditedRef.current = true;
+                  setRangeFrom(monthStart);
+                  setRangeTo(dbToday());
+                }}
+                className={cn(
+                  "rounded-md border px-2.5 py-1 text-[12px] font-semibold transition-colors",
+                  rangeFrom === monthStart
+                    ? "border-[#16233a] bg-[#16233a] text-white"
+                    : "border-[#d8e0ec] bg-white text-[#16233a] hover:bg-[#f1f5fa]",
+                )}
+              >
+                เฉพาะเดือนนี้
+              </button>
+            </div>
             <div className="flex flex-wrap items-end gap-2">
               <label className="block text-[13.5px] font-medium text-[#16233a]">
                 ตั้งแต่วันที่
                 <input
                   type="date"
                   value={rangeFrom}
-                  onChange={(e) => setRangeFrom(e.target.value)}
+                  onChange={(e) => {
+                    rangeFromEditedRef.current = true;
+                    setRangeFrom(e.target.value);
+                  }}
                   className="mt-1 h-10 rounded-lg border border-[#d8e0ec] bg-white px-3 text-[14px] focus:border-[#2474c6] focus:outline-none"
                 />
               </label>

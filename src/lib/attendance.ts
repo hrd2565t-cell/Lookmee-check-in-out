@@ -718,21 +718,43 @@ export async function fetchGroupRangeSummary(
   try {
     let query = supabase
       .from("attendance_sessions")
-      .select("session_date,class_groups!inner(name),attendance_records(status,students!inner(student_code,prefix,first_name,last_name,class_no))")
+      .select("session_date,class_groups!inner(name),attendance_records(status,students!inner(student_code,prefix,first_name,last_name,class_no,status))")
       .gte("session_date", from)
       .lte("session_date", to)
       .order("session_date");
 
+    let studentQuery = supabase
+      .from("students")
+      .select("student_code,prefix,first_name,last_name,class_no,class_groups!inner(name)")
+      .eq("status", "active");
+
+    let leaveQuery = supabase
+      .from("leave_requests")
+      .select("date_from,date_to,status,students!inner(student_code,class_groups!inner(name))")
+      .eq("status", "approved")
+      .lte("date_from", to)
+      .gte("date_to", from);
+
     if (isCombinedM1(groupName)) {
       query = query.in("class_groups.name", M1_SUBGROUPS);
+      studentQuery = studentQuery.in("class_groups.name", M1_SUBGROUPS);
+      leaveQuery = leaveQuery.in("students.class_groups.name", M1_SUBGROUPS);
     } else {
       query = query.eq("class_groups.name", groupName);
+      studentQuery = studentQuery.eq("class_groups.name", groupName);
+      leaveQuery = leaveQuery.eq("students.class_groups.name", groupName);
     }
 
-    const { data, error } = await query;
+    const [{ data, error }, { data: activeStudents }, { data: leaveData }] = await Promise.all([
+      query,
+      studentQuery,
+      leaveQuery,
+    ]);
     if (error || !data) return null;
+
     const days = new Set<string>();
     const map = new Map<string, RangeSummaryRow>();
+
     for (const s of data as unknown as Array<{
       session_date: string;
       attendance_records: Array<{
@@ -743,15 +765,17 @@ export async function fetchGroupRangeSummary(
           first_name: string;
           last_name: string | null;
           class_no: string;
+          status: string;
         };
       }>;
     }>) {
-      if (!isWeekend(s.session_date)) {
-        days.add(s.session_date);
-      }
+      // ข้ามวันเสาร์-อาทิตย์ทั้งหมด ไม่นับเป็นวันเรียนหรือยอดมา/ขาด
+      if (isWeekend(s.session_date)) continue;
+      days.add(s.session_date);
+
       for (const r of s.attendance_records) {
         const st = r.students;
-        if (!st.student_code) continue;
+        if (!st.student_code || st.status !== "active") continue;
         const last = st.last_name ?? "";
         const cur = map.get(st.student_code) ?? {
           code: st.student_code,
@@ -772,48 +796,71 @@ export async function fetchGroupRangeSummary(
       }
     }
 
-    // ดึงใบลาที่ได้รับอนุมัติ (approved) ในช่วงวันที่นี้ เพื่อสรุปยอดลาเรียน
-    try {
-      let leaveQuery = supabase
-        .from("leave_requests")
-        .select("date_from,date_to,status,students!inner(student_code,class_groups!inner(name))")
-        .eq("status", "approved")
-        .lte("date_from", to)
-        .gte("date_to", from);
+    const approvedLeaves = (leaveData ?? []) as unknown as Array<{
+      date_from: string;
+      date_to: string;
+      students: { student_code: string | null };
+    }>;
 
-      if (isCombinedM1(groupName)) {
-        leaveQuery = leaveQuery.in("students.class_groups.name", M1_SUBGROUPS);
-      } else {
-        leaveQuery = leaveQuery.eq("students.class_groups.name", groupName);
+    // ถ้าไม่มีรอบเช็คชื่อวันเรียนและไม่มีใบลาในช่วงนี้เลย คืนค่าว่าง
+    if (days.size === 0 && approvedLeaves.length === 0) {
+      return [];
+    }
+
+    // เติมนักเรียน active ที่อาจยังไม่เคยสแกนหรือลางานในวันที่มีเช็คชื่อ ให้แสดงครบทุกคนในห้อง
+    for (const st of (activeStudents ?? []) as unknown as Array<{
+      student_code: string | null;
+      prefix: string;
+      first_name: string;
+      last_name: string | null;
+      class_no: string;
+    }>) {
+      if (!st.student_code || map.has(st.student_code)) continue;
+      const last = st.last_name ?? "";
+      map.set(st.student_code, {
+        code: st.student_code,
+        number: st.class_no,
+        name: `${st.prefix}${st.first_name}${last ? ` ${last}` : ""}`,
+        present: 0,
+        late: 0,
+        activity: 0,
+        absent: 0,
+        leave: 0,
+        days: 0,
+      });
+    }
+
+    // นับวันลาที่อนุมัติ (จำกัดขอบเขตให้อยู่ในช่วง from..to และนับเฉพาะ จ.-ศ.)
+    const countedLeaveDates = new Map<string, Set<string>>();
+    for (const l of approvedLeaves) {
+      const sc = l.students.student_code;
+      if (!sc) continue;
+      const cur = map.get(sc);
+      if (!cur) continue;
+      const startIso = l.date_from < from ? from : l.date_from;
+      const endIso = l.date_to > to ? to : l.date_to;
+      if (startIso > endIso) continue;
+      let seen = countedLeaveDates.get(sc);
+      if (!seen) {
+        seen = new Set<string>();
+        countedLeaveDates.set(sc, seen);
       }
-
-      const { data: leaveData } = await leaveQuery;
-      if (leaveData) {
-        for (const l of leaveData as unknown as Array<{
-          date_from: string;
-          date_to: string;
-          students: { student_code: string | null };
-        }>) {
-          const sc = l.students.student_code;
-          if (!sc) continue;
-          const cur = map.get(sc);
-          if (cur) {
-            // นับเฉพาะวันจันทร์-ศุกร์ ไม่รวมวันหยุดเสาร์-อาทิตย์
-            const cDate = new Date(`${l.date_from}T00:00:00`);
-            const eDate = new Date(`${l.date_to}T00:00:00`);
-            let lDays = 0;
-            let g = 0;
-            while (cDate <= eDate && g++ < 60) {
-              const d = cDate.getDay();
-              if (d !== 0 && d !== 6) lDays++;
-              cDate.setDate(cDate.getDate() + 1);
-            }
-            cur.leave = (cur.leave || 0) + (lDays || 1);
+      const cDate = new Date(`${startIso}T00:00:00`);
+      const eDate = new Date(`${endIso}T00:00:00`);
+      let lDays = 0;
+      let g = 0;
+      while (cDate <= eDate && g++ < 180) {
+        const d = cDate.getDay();
+        if (d !== 0 && d !== 6) {
+          const ds = `${cDate.getFullYear()}-${String(cDate.getMonth() + 1).padStart(2, "0")}-${String(cDate.getDate()).padStart(2, "0")}`;
+          if (!seen.has(ds)) {
+            seen.add(ds);
+            lDays++;
           }
         }
+        cDate.setDate(cDate.getDate() + 1);
       }
-    } catch {
-      // ignore leave query error to keep attendance data safe
+      cur.leave = (cur.leave || 0) + lDays;
     }
 
     const totalDays = days.size;

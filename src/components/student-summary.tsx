@@ -13,7 +13,9 @@ import {
   ScanIcon,
 } from "@/components/icons";
 import {
+  clearStudentSession,
   fetchMyHistory,
+  fetchMyTermHistory,
   getStudentCode,
   getStudentToken,
   lookupStudent,
@@ -22,12 +24,15 @@ import {
   type MyHistory,
   type StudentIdentity,
 } from "@/lib/student";
+import { isWeekend } from "@/lib/attendance";
 import { LEAVE_TYPE_LABEL, type LeaveType } from "@/lib/leaves";
 import {
+  defaultThaiTerm,
   fetchAbsencesInRange,
   fetchLimits,
   fetchTerms,
   levelOf,
+  type SchoolTerm,
 } from "@/lib/terms";
 import { cn } from "@/lib/cn";
 
@@ -46,7 +51,7 @@ export function StudentSummaryShell({
 }) {
   const router = useRouter();
   const logout = () => {
-    document.cookie = "lookmee_student=; Path=/; Max-Age=0; SameSite=Lax";
+    clearStudentSession();
     router.push("/login");
     router.refresh();
   };
@@ -307,7 +312,7 @@ const THAI_MONTHS = [
   "มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
   "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม",
 ];
-const THAI_DOW = ["Sun", "Mo", "Tie", "Wd", "Thu", "Fr", "Sa"];
+const THAI_DOW = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const PASS_THRESHOLD = 80;
 
 const monthKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
@@ -318,7 +323,7 @@ const monthLabel = (ym: string) => {
 };
 const fmtDate = (iso: string) => {
   const [y, m, d] = iso.split("-");
-  return y && m && d ? `${d} ก.${(["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."] as string[])[Number(m)]} ${Number(y) + 543}` : iso;
+  return y && m && d ? `${d} ${(["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."] as string[])[Number(m)] ?? m} ${Number(y) + 543}` : iso;
 };
 
 export const openStudentModal = (which: "leave" | "dispute" | "help") => {
@@ -331,6 +336,9 @@ export default function StudentSummaryPage() {
   const router = useRouter();
   const [identity, setIdentity] = useState<StudentIdentity | null>(null);
   const [history, setHistory] = useState<MyHistory | null>(null);
+  const [termHistory, setTermHistory] = useState<MyHistory | null>(null);
+  const [activeTerm, setActiveTerm] = useState<SchoolTerm>(() => defaultThaiTerm());
+  const [summaryScope, setSummaryScope] = useState<"term" | "month">("term");
   const [month, setMonth] = useState(monthKey(new Date()));
   const [limitInfo, setLimitInfo] = useState<{
     max: number | null;
@@ -350,7 +358,11 @@ export default function StudentSummaryPage() {
     }
     let cancelled = false;
     (async () => {
-      const [id, h] = await Promise.all([lookupStudent(code), load(code, month)]);
+      const [id, h, th] = await Promise.all([
+        lookupStudent(code),
+        load(code, month),
+        fetchMyTermHistory(code, activeTerm.startsOn, activeTerm.endsOn),
+      ]);
       if (cancelled) return;
       if (!id) {
         router.replace("/login");
@@ -358,38 +370,53 @@ export default function StudentSummaryPage() {
       }
       setIdentity(id);
       setHistory(h ?? { attendance: [], leaves: [] });
+      setTermHistory(th ?? { attendance: [], leaves: [] });
     })();
     return () => {
       cancelled = true;
     };
-  }, [router, month]);
+  }, [router, month, activeTerm.startsOn, activeTerm.endsOn]);
 
   const att = useMemo(() => history?.attendance ?? [], [history]);
   const leaves = useMemo(() => history?.leaves ?? [], [history]);
+  const termAtt = useMemo(() => termHistory?.attendance ?? [], [termHistory]);
+  const termLeaves = useMemo(() => termHistory?.leaves ?? [], [termHistory]);
 
   const refresh = async () => {
     const code = getStudentCode();
     if (!code) return;
-    const h = await load(code, month);
+    const [h, th] = await Promise.all([
+      load(code, month),
+      fetchMyTermHistory(code, activeTerm.startsOn, activeTerm.endsOn),
+    ]);
     if (h) setHistory(h);
+    if (th) setTermHistory(th);
   };
 
-  // เกณฑ์ขาดของเทอมนี้ (แบนเนอร์ใต้ % bar)
+  // เกณฑ์ขาดและช่วงภาคเรียนปัจจุบัน (แบนเนอร์ใต้ % bar + ซิงค์ช่วงเทอมถ้า DB เปิดให้อ่าน)
   useEffect(() => {
     if (!identity) return;
     let cancelled = false;
     (async () => {
       const [terms, limits] = await Promise.all([fetchTerms(), fetchLimits()]);
-      const term = terms?.find((t) => t.isCurrent) ?? null;
+      const dbTerm = terms?.find((t) => t.isCurrent) ?? null;
+      if (dbTerm && !cancelled) {
+        setActiveTerm((prev) =>
+          prev.startsOn === dbTerm.startsOn && prev.endsOn === dbTerm.endsOn && prev.name === dbTerm.name
+            ? prev
+            : dbTerm,
+        );
+      }
+      const termForLimit = dbTerm ?? defaultThaiTerm();
       const lim = limits?.find((l) => l.level === levelOf(identity.group)) ?? null;
-      if (!term || !lim || lim.maxAbsent === null) {
+      if (!lim || lim.maxAbsent === null) {
         if (!cancelled) setLimitInfo(null);
         return;
       }
-      const absent =
-        (await fetchAbsencesInRange(identity.code, term.startsOn, term.endsOn)) ?? 0;
+      const absentCount =
+        (await fetchAbsencesInRange(identity.code, termForLimit.startsOn, termForLimit.endsOn)) ?? 0;
       if (!cancelled) {
-        setLimitInfo({ max: lim.maxAbsent, absent, termName: term.name });
+        setLimitInfo({ max: lim.maxAbsent, absent: absentCount, termName: termForLimit.name });
       }
     })();
     return () => {
@@ -397,18 +424,92 @@ export default function StudentSummaryPage() {
     };
   }, [identity]);
 
-  const present = att.filter((a) => a.status === "present").length;
-  const late = att.filter((a) => a.status === "late").length;
-  const absent = att.filter((a) => a.status === "absent").length;
-  const activity = att.filter((a) => a.status === "activity").length;
-  const leaveApproved = leaves.filter((l) => l.status === "approved");
-  const sickCount = leaveApproved.filter((l) => l.type === "sick").length;
-  const personalCount = leaveApproved.filter((l) => l.type === "personal").length;
-  const otherLeaveCount = leaveApproved.filter((l) => l.type === "other").length;
-  const total = att.length;
-  const attended = present + late + activity;
-  const pct = total > 0 ? Math.round((attended / total) * 1000) / 10 : 0;
-  const passed = total > 0 && pct >= PASS_THRESHOLD;
+  const [calY, calM] = month.split("-").map(Number) as [number, number];
+
+  const activeAtt = summaryScope === "term" ? termAtt : att;
+  const activeLeaves = summaryScope === "term" ? termLeaves : leaves;
+  const [scopeFrom, scopeTo] = useMemo(() => {
+    if (summaryScope === "term") {
+      return [activeTerm.startsOn, activeTerm.endsOn] as const;
+    }
+    const lastDay = new Date(calY, calM ?? 1, 0).getDate();
+    const ym = `${calY}-${String(calM).padStart(2, "0")}`;
+    return [`${ym}-01`, `${ym}-${String(lastDay).padStart(2, "0")}`] as const;
+  }, [summaryScope, activeTerm.startsOn, activeTerm.endsOn, calY, calM]);
+
+  const {
+    present,
+    late,
+    absent,
+    activity,
+    leaveDays,
+    sickDays,
+    personalDays,
+    otherLeaveDays,
+    lateDeduction,
+    total,
+    pct,
+    passed,
+  } = useMemo(() => {
+    const attByDate = new Map<string, string>();
+    for (const a of activeAtt) {
+      if (!a.date || isWeekend(a.date)) continue;
+      if (!attByDate.has(a.date)) {
+        attByDate.set(a.date, a.status);
+      }
+    }
+    const statuses = [...attByDate.values()];
+    const p = statuses.filter((s) => s === "present").length;
+    const l = statuses.filter((s) => s === "late").length;
+    const ab = statuses.filter((s) => s === "absent").length;
+    const act = statuses.filter((s) => s === "activity").length;
+
+    const approved = activeLeaves.filter((lv) => lv.status === "approved");
+    const countedLeaveDates = new Set<string>();
+    let sick = 0;
+    let personal = 0;
+    let other = 0;
+    for (const lv of approved) {
+      const startIso = lv.date_from < scopeFrom ? scopeFrom : lv.date_from;
+      const endIso = lv.date_to > scopeTo ? scopeTo : lv.date_to;
+      if (startIso > endIso) continue;
+      const cur = new Date(`${startIso}T00:00:00`);
+      const end = new Date(`${endIso}T00:00:00`);
+      let g = 0;
+      while (cur <= end && g++ < 180) {
+        const dow = cur.getDay();
+        if (dow !== 0 && dow !== 6) {
+          const key = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
+          if (!attByDate.has(key) && !countedLeaveDates.has(key)) {
+            countedLeaveDates.add(key);
+            if (lv.type === "sick") sick++;
+            else if (lv.type === "personal") personal++;
+            else other++;
+          }
+        }
+        cur.setDate(cur.getDate() + 1);
+      }
+    }
+    const lvDays = countedLeaveDates.size;
+    const lDeduct = Math.floor(l / 3);
+    const tot = p + l + act + ab + lvDays;
+    const attSum = Math.max(0, p + l + act - lDeduct);
+    const ratio = tot > 0 ? Math.round((attSum / tot) * 1000) / 10 : 0;
+    return {
+      present: p,
+      late: l,
+      absent: ab,
+      activity: act,
+      leaveDays: lvDays,
+      sickDays: sick,
+      personalDays: personal,
+      otherLeaveDays: other,
+      lateDeduction: lDeduct,
+      total: tot,
+      pct: ratio,
+      passed: tot > 0 && ratio >= PASS_THRESHOLD,
+    };
+  }, [activeAtt, activeLeaves, scopeFrom, scopeTo]);
 
   // ปฏิทิน: วันที่ → สถานะ (เช็กชื่อก่อน, ใบลาครอบคลุมทีหลัง)
   const dayStatus = useMemo(() => {
@@ -440,7 +541,6 @@ export default function StudentSummaryPage() {
     return m;
   }, [att, leaves]);
 
-  const [calY, calM] = month.split("-").map(Number) as [number, number];
   const firstDow = new Date(calY, (calM ?? 1) - 1, 1).getDay();
   const daysInMonth = new Date(calY, calM ?? 1, 0).getDate();
   const cells: Array<{ day: number | null; date: string | null }> = [];
@@ -479,7 +579,7 @@ export default function StudentSummaryPage() {
       status: "approved" | "pending" | "rejected";
       statusLabel: string;
     }> = [];
-    att.forEach((a, i) => {
+    activeAtt.forEach((a, i) => {
       if (a.status === "absent") {
         rows.push({ key: `a-${i}`, date: a.date, dateLabel: fmtDate(a.date), type: "ขาดเรียน", detail: "ไม่ปรากฏตัว", proof: "-", status: "pending", statusLabel: "รอดำเนินการ" });
       } else if (a.status === "late") {
@@ -488,7 +588,7 @@ export default function StudentSummaryPage() {
         rows.push({ key: `a-${i}`, date: a.date, dateLabel: fmtDate(a.date), type: "กิจกรรม", detail: "เข้าร่วมกิจกรรม", proof: "-", status: "approved", statusLabel: "อนุมัติแล้ว" });
       }
     });
-    leaves.forEach((l, i) => {
+    activeLeaves.forEach((l, i) => {
       rows.push({
         key: `l-${i}`,
         date: l.date_from,
@@ -501,7 +601,7 @@ export default function StudentSummaryPage() {
       });
     });
     return rows.sort((a, b) => b.date.localeCompare(a.date));
-  }, [att, leaves]);
+  }, [activeAtt, activeLeaves]);
 
   const shiftMonth = (delta: number) => {
     const d = new Date(calY, (calM ?? 1) - 1 + delta, 1);
@@ -531,10 +631,10 @@ export default function StudentSummaryPage() {
   const statCards = [
     { label: "มาเรียน", eng: "Present", value: present, unit: "วัน", num: "text-[#1e8e3e]", icon: <CheckCircleIcon className="h-6 w-6 text-[#1e8e3e]" />, sub: null as string | null },
     { label: "ขาดเรียน", eng: "Absent", value: absent, unit: "วัน", num: "text-[#c62828]", icon: <AlertCircleIcon className="h-6 w-6 text-[#c62828]" />, sub: null },
-    { label: "ลาเรียน", eng: "Leave", value: leaveApproved.length, unit: "วัน", num: "text-[#2474c6]", icon: <ReportIcon className="h-6 w-6 text-[#2474c6]" />, sub: `ป่วย ${sickCount} / กิจ ${personalCount} / อื่นๆ ${otherLeaveCount}` },
-    { label: "มาสาย", eng: "Late", value: late, unit: "วัน", num: "text-[#e69500]", icon: <ClockIcon className="h-6 w-6 text-[#e69500]" />, sub: null },
+    { label: "ลาเรียน", eng: "Leave", value: leaveDays, unit: "วัน", num: "text-[#2474c6]", icon: <ReportIcon className="h-6 w-6 text-[#2474c6]" />, sub: `ป่วย ${sickDays} / กิจ ${personalDays} / อื่นๆ ${otherLeaveDays}` },
+    { label: "มาสาย", eng: "Late", value: late, unit: "วัน", num: "text-[#e69500]", icon: <ClockIcon className="h-6 w-6 text-[#e69500]" />, sub: late >= 3 ? `เทียบเท่าขาด ${lateDeduction} วัน` : null },
     { label: "กิจกรรม", eng: "Activity", value: activity, unit: "วัน", num: "text-[#00897b]", icon: <ScanIcon className="h-6 w-6 text-[#00897b]" />, sub: null },
-    { label: "รวมวันเรียนสะสม", eng: "Total Days", value: total, unit: "วัน", num: "text-[#5b6b82]", icon: null, sub: null },
+    { label: "รวมวันเรียนสะสม", eng: "Total Days", value: total, unit: "วัน", num: "text-[#5b6b82]", icon: null, sub: summaryScope === "term" ? activeTerm.name : monthLabel(month) },
   ];
 
   return (
@@ -548,6 +648,37 @@ export default function StudentSummaryPage() {
         {/* แถบ % + การ์ดสถิติ */}
         <div className="min-w-0">
           <Card className="p-4" >
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-lg border border-[#d8e0ec] bg-[#f4f7fb] p-0.5 text-[12.5px]">
+                <button
+                  type="button"
+                  onClick={() => setSummaryScope("term")}
+                  className={cn(
+                    "rounded-md px-3 py-1 font-bold transition-colors",
+                    summaryScope === "term"
+                      ? "bg-[#16233a] text-white shadow-xs"
+                      : "text-[#5b6b82] hover:text-[#16233a]",
+                  )}
+                >
+                  สะสมทั้งภาคเรียน ({activeTerm.name})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSummaryScope("month")}
+                  className={cn(
+                    "rounded-md px-3 py-1 font-bold transition-colors",
+                    summaryScope === "month"
+                      ? "bg-[#16233a] text-white shadow-xs"
+                      : "text-[#5b6b82] hover:text-[#16233a]",
+                  )}
+                >
+                  เฉพาะเดือน {monthLabel(month)}
+                </button>
+              </div>
+              <span className="text-[12px] text-[#5b6b82]">
+                ช่วง {fmtDate(scopeFrom)} – {fmtDate(scopeTo)}
+              </span>
+            </div>
             <div id="summary-top" className="relative h-11 overflow-hidden rounded-lg bg-[#d5dde8]">
               <div
                 className={cn("flex h-full items-center rounded-lg", passed ? "bg-[#1e8e3e]" : "bg-[#e65100]")}
@@ -557,7 +688,7 @@ export default function StudentSummaryPage() {
                   {total > 0 ? (
                     <>ร้อยละการเข้าเรียนสะสม: {pct}% ({passed ? "ผ่านเกณฑ์" : "ไม่ผ่านเกณฑ์"})</>
                   ) : (
-                    <>ยังไม่มีข้อมูลเดือนนี้</>
+                    <>{summaryScope === "term" ? "ยังไม่มีข้อมูลภาคเรียนนี้" : "ยังไม่มีข้อมูลเดือนนี้"}</>
                   )}
                 </p>
               </div>
@@ -674,7 +805,7 @@ export default function StudentSummaryPage() {
           <p className="mb-2 text-[12.5px] text-[#5b6b82]">Non-Attendance &amp; Exception Log</p>
           {exceptions.length === 0 ? (
             <p className="py-6 text-center text-[14px] text-[#5b6b82]">
-              {total === 0 ? "เดือนนี้ยังไม่มีข้อมูล" : "ไม่มีรายการผิดปกติ — ดีมาก!"}
+              {total === 0 ? (summaryScope === "term" ? "ภาคเรียนนี้ยังไม่มีข้อมูล" : "เดือนนี้ยังไม่มีข้อมูล") : "ไม่มีรายการผิดปกติ — ดีมาก!"}
             </p>
           ) : (
             <div className="slim-scroll -mx-4 overflow-x-auto px-4 sm:-mx-5 sm:px-5">
