@@ -51,6 +51,45 @@ import { cn } from "@/lib/cn";
 const inputCls =
   "h-10 w-full rounded-lg border border-[#d8e0ec] bg-white px-3 text-[14px] text-[#16233a] placeholder:text-[#8a97ab] focus:border-[#2474c6] focus:outline-none";
 
+/** เรียงวิชาที่เปิดสอนอยู่จริงขึ้นก่อนวิชาประวัติเก่า/เก็บคลัง */
+function sortSubjectsForPicker(list: ClassSubject[]): ClassSubject[] {
+  const rank = (s: ClassSubject) => (s.isActive && s.isAssigned ? 0 : s.isActive ? 1 : 2);
+  return [...list].sort(
+    (a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, "th", { numeric: true }),
+  );
+}
+
+/** เลือกวิชาที่เหมาะสมที่สุด: คงชื่อวิชาเดิมถ้าเปิดสอนอยู่ -> ค่าที่เคยเลือกถ้าเปิดสอนอยู่ -> วิชาที่เปิดสอนแรก */
+function pickPreferredSubjectId(
+  list: ClassSubject[],
+  preferredName: string,
+  savedId: string,
+): string {
+  if (preferredName) {
+    const sameActive = list.find(
+      (item) => item.name === preferredName && item.isActive && item.isAssigned,
+    );
+    if (sameActive) return sameActive.id;
+  }
+  if (savedId) {
+    const savedActive = list.find(
+      (item) => item.id === savedId && item.isActive && item.isAssigned,
+    );
+    if (savedActive) return savedActive.id;
+  }
+  const firstActive = list.find((item) => item.isActive && item.isAssigned);
+  if (firstActive) return firstActive.id;
+  if (preferredName) {
+    const sameAny = list.find((item) => item.name === preferredName);
+    if (sameAny) return sameAny.id;
+  }
+  if (savedId) {
+    const savedAny = list.find((item) => item.id === savedId);
+    if (savedAny) return savedAny.id;
+  }
+  return list[0]?.id ?? "";
+}
+
 /* ---------- หน้ากรอกคะแนนรายบุคคล (Grading Sheets) ---------- */
 export default function GradingPage() {
   const { groups: rosterGroups, students: rosterStudents } = useRoster();
@@ -169,8 +208,19 @@ export default function GradingPage() {
     ? terms.find((t) => t.id === activeSubjectItem.termId) ?? null
     : null;
   const sheetTerm = termId === "all" ? subjectTerm : activeTerm;
+  const primaryActiveSubject = useMemo(
+    () => subjects.find((s) => s.isActive && s.isAssigned) ?? null,
+    [subjects],
+  );
+  const lastSubjectNameRef = useRef<string>("");
+  useEffect(() => {
+    if (activeSubject) lastSubjectNameRef.current = activeSubject;
+  }, [activeSubject]);
+
   const selectSubject = (value: string, groupName = activeGroup, termScope = termId) => {
     setSubjectId(value);
+    const chosen = subjects.find((item) => item.id === value);
+    if (chosen?.name) lastSubjectNameRef.current = chosen.name;
     if (typeof window === "undefined" || !groupName) return;
     const key = `lookmee-teacher-subject:${groupName}:${termScope}`;
     if (value) window.localStorage.setItem(key, value);
@@ -242,7 +292,7 @@ export default function GradingPage() {
       if (cancelled) return;
       setSubjectsScope(scope);
       setSubjectLoadError(rows === null);
-      const available = rows ?? [];
+      const available = sortSubjectsForPicker(rows ?? []);
       setSubjects(available);
       let savedId = "";
       try {
@@ -250,7 +300,10 @@ export default function GradingPage() {
       } catch {
         /* ใช้วิชาแรกแทนเมื่อ storage ใช้ไม่ได้ */
       }
-      setSubjectId(available.some((item) => item.id === savedId) ? savedId : (available[0]?.id ?? ""));
+      const chosenId = pickPreferredSubjectId(available, lastSubjectNameRef.current, savedId);
+      setSubjectId(chosenId);
+      const chosenName = available.find((item) => item.id === chosenId)?.name;
+      if (chosenName) lastSubjectNameRef.current = chosenName;
     });
     return () => {
       cancelled = true;
@@ -414,6 +467,25 @@ export default function GradingPage() {
   const safePage = Math.min(page, totalPages);
   const pageRows = filteredStudents.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
   const dirtyCount = drafts.size;
+
+  const confirmDiscardDrafts = () => {
+    if (dirtyCount === 0) return true;
+    return window.confirm(
+      `คุณมีคะแนนที่แก้ไขค้างไว้ ${dirtyCount} ช่อง แต่ยังไม่ได้กด "บันทึกทั้งหมด (Save All)"\n\nหากเปลี่ยนตอนนี้ คะแนนที่ยังไม่ได้บันทึกจะหายไป ต้องการดำเนินการต่อหรือไม่?`,
+    );
+  };
+
+  useEffect(() => {
+    if (dirtyCount === 0) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
+  }, [dirtyCount]);
 
   const setDraft = (aId: string, code: string, v: string) => {
     setDrafts((prev) => {
@@ -1017,9 +1089,12 @@ export default function GradingPage() {
       return;
     }
     setSubjectLoadError(false);
-    setSubjects(rows);
+    const sorted = sortSubjectsForPicker(rows);
+    setSubjects(sorted);
     setSubjectsScope(`${activeGroup}|${termId}`);
-    if (!rows.some((row) => row.id === subjectId)) selectSubject(rows[0]?.id ?? "");
+    if (!sorted.some((row) => row.id === subjectId)) {
+      selectSubject(pickPreferredSubjectId(sorted, lastSubjectNameRef.current, subjectId));
+    }
   };
 
   return (
@@ -1040,6 +1115,7 @@ export default function GradingPage() {
               <select
                 value={activeGroup}
                 onChange={(e) => {
+                  if (!confirmDiscardDrafts()) return;
                   setSelectedGroup(e.target.value);
                   setM1RoomFilter("all");
                 }}
@@ -1068,7 +1144,10 @@ export default function GradingPage() {
             <span className="relative mt-1 block">
               <select
                 value={activeSubjectItem?.id ?? ""}
-                onChange={(e) => selectSubject(e.target.value)}
+                onChange={(e) => {
+                  if (!confirmDiscardDrafts()) return;
+                  selectSubject(e.target.value);
+                }}
                 className="h-10 w-full appearance-none rounded-lg border border-[#d8e0ec] bg-white pl-3 pr-9 text-[14px] focus:border-[#2474c6] focus:outline-none"
               >
                 {subjects.length === 0 ? (
@@ -1087,7 +1166,10 @@ export default function GradingPage() {
             <span className="relative mt-1 block">
               <select
                 value={termId}
-                onChange={(e) => setTermId(e.target.value)}
+                onChange={(e) => {
+                  if (!confirmDiscardDrafts()) return;
+                  setTermId(e.target.value);
+                }}
                 className="h-10 w-full appearance-none rounded-lg border border-[#d8e0ec] bg-white pl-3 pr-9 text-[14px] focus:border-[#2474c6] focus:outline-none"
               >
                 <option value="all">ทุกภาคเรียน</option>
@@ -1141,6 +1223,38 @@ export default function GradingPage() {
             </select>
           </div>
         </div>
+        {activeSubjectItem && (!activeSubjectItem.isAssigned || !activeSubjectItem.isActive) && primaryActiveSubject ? (
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#fed7aa] bg-[#fff7ed] px-3 py-2 text-[13px] text-[#9a3412]">
+            <span>
+              ℹ️ ขณะนี้กำลังดูข้อมูลวิชา{!activeSubjectItem.isActive ? "ที่เก็บเข้าคลัง" : "ประวัติเก่า"} (<b>{activeSubjectItem.name}</b>)
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (!confirmDiscardDrafts()) return;
+                selectSubject(primaryActiveSubject.id);
+              }}
+              className="rounded-md bg-[#2474c6] px-3 py-1 text-[12.5px] font-bold text-white hover:bg-[#1d5ea2]"
+            >
+              สลับไปวิชา &quot;{primaryActiveSubject.name}&quot;
+            </button>
+          </div>
+        ) : null}
+        {dirtyCount > 0 ? (
+          <div role="status" className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#fcd34d] bg-[#fef9c3] px-3 py-2 text-[13px] font-semibold text-[#854d0e]">
+            <span>
+              ⚠️ มีคะแนนที่ยังไม่ได้บันทึก {dirtyCount} ช่อง — กรุณากดบันทึกก่อนเปลี่ยนห้องหรือปิดหน้านี้
+            </span>
+            <UIButton
+              variant="green"
+              onClick={() => void saveAll()}
+              disabled={saving}
+              className="h-8 px-3 text-[12.5px] disabled:opacity-40"
+            >
+              {saving ? "กำลังบันทึก..." : `บันทึกคะแนนทันที (${dirtyCount})`}
+            </UIButton>
+          </div>
+        ) : null}
         {notice ? (
           <p role="status" className="mt-2 rounded-lg bg-[#e8f1fb] px-3 py-2 text-[13.5px] font-medium text-[#1a5da3]">
             {notice}
