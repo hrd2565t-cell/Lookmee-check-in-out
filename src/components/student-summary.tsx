@@ -26,7 +26,13 @@ import {
   type MyHistory,
   type StudentIdentity,
 } from "@/lib/student";
-import { computeAttendanceSummary, monthDateRange } from "@/lib/attendance-summary";
+import { isWeekend } from "@/lib/attendance";
+import {
+  computeAttendanceSummary,
+  filterAttendanceByRange,
+  filterLeavesByRange,
+  monthDateRange,
+} from "@/lib/attendance-summary";
 import { LEAVE_TYPE_LABEL, type LeaveType } from "@/lib/leaves";
 import {
   defaultThaiTerm,
@@ -318,9 +324,60 @@ const monthLabel = (ym: string) => {
   if (!y || !m) return ym;
   return `${THAI_MONTHS[m - 1]} ${y + 543}`;
 };
+const THAI_MONTHS_SHORT = [
+  "", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
+  "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค.",
+];
+
 const fmtDate = (iso: string) => {
   const [y, m, d] = iso.split("-");
-  return y && m && d ? `${d} ${(["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."] as string[])[Number(m)] ?? m} ${Number(y) + 543}` : iso;
+  return y && m && d ? `${d} ${THAI_MONTHS_SHORT[Number(m)] ?? m} ${Number(y) + 543}` : iso;
+};
+
+const fmtDateRange = (from: string, to?: string | null) => {
+  if (!to || to === from) return fmtDate(from);
+  const [fy, fm, fd] = from.split("-");
+  const [ty, tm, td] = to.split("-");
+  if (!fy || !fm || !fd || !ty || !tm || !td) return `${fmtDate(from)} – ${fmtDate(to)}`;
+  if (fy === ty && fm === tm) {
+    return `${fd}–${td} ${THAI_MONTHS_SHORT[Number(fm)] ?? fm} ${Number(fy) + 543}`;
+  }
+  if (fy === ty) {
+    return `${fd} ${THAI_MONTHS_SHORT[Number(fm)] ?? fm} – ${td} ${THAI_MONTHS_SHORT[Number(tm)] ?? tm} ${Number(fy) + 543}`;
+  }
+  return `${fmtDate(from)} – ${fmtDate(to)}`;
+};
+
+const fmtTime = (iso: string | null | undefined): string | null => {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit", hour12: false });
+};
+
+const countWeekdaysInRange = (
+  fromIso: string,
+  toIso: string,
+  excludedDates?: { has: (date: string) => boolean },
+) => {
+  const cur = new Date(`${fromIso}T00:00:00`);
+  const end = new Date(`${toIso}T00:00:00`);
+  if (Number.isNaN(cur.getTime()) || Number.isNaN(end.getTime()) || cur > end) {
+    return { totalWeekdays: 0, countedWeekdays: 0 };
+  }
+  let totalWeekdays = 0;
+  let countedWeekdays = 0;
+  let guard = 0;
+  while (cur <= end && guard++ < 366) {
+    const dow = cur.getDay();
+    if (dow !== 0 && dow !== 6) {
+      totalWeekdays++;
+      const key = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
+      if (!excludedDates?.has(key)) countedWeekdays++;
+    }
+    cur.setDate(cur.getDate() + 1);
+  }
+  return { totalWeekdays, countedWeekdays };
 };
 
 export const openStudentModal = (which: "leave" | "dispute" | "help") => {
@@ -328,6 +385,68 @@ export const openStudentModal = (which: "leave" | "dispute" | "help") => {
 };
 
 type DayStatus = "present" | "absent" | "late" | "activity" | "leave";
+type TableFilter = "exceptions" | "present" | "absent" | "leave" | "late" | "activity" | "all";
+type LogCategory = "present" | "absent" | "leave" | "late" | "activity";
+type LogRow = {
+  key: string;
+  category: LogCategory;
+  sortDate: string;
+  dateLabel: string;
+  type: string;
+  typeColor: string;
+  detail: string;
+  proof: string;
+  status: "approved" | "pending" | "rejected";
+  statusLabel: string;
+};
+
+const TABLE_PAGE_SIZE = 5;
+
+const LOG_TYPE_COLOR: Record<LogCategory, string> = {
+  present: "text-[#1e8e3e]",
+  absent: "text-[#c62828]",
+  leave: "text-[#2474c6]",
+  late: "text-[#d97706]",
+  activity: "text-[#00897b]",
+};
+
+const TABLE_META: Record<TableFilter, { title: string; subtitle: string; emptyText: string }> = {
+  exceptions: {
+    title: "รายการที่ไม่ปกติ",
+    subtitle: "Non-Attendance & Exception Log",
+    emptyText: "ไม่มีรายการผิดปกติ — ดีมาก!",
+  },
+  present: {
+    title: "ประวัติมาเรียน",
+    subtitle: "Present Attendance Log",
+    emptyText: "ไม่มีรายการมาเรียนในช่วงนี้",
+  },
+  absent: {
+    title: "ประวัติขาดเรียน",
+    subtitle: "Absent Records",
+    emptyText: "ไม่มีรายการขาดเรียน — ดีมาก!",
+  },
+  leave: {
+    title: "ประวัติการลา",
+    subtitle: "Leave Requests",
+    emptyText: "ไม่มีประวัติการลาในช่วงนี้",
+  },
+  late: {
+    title: "ประวัติมาสาย",
+    subtitle: "Late Arrival Log",
+    emptyText: "ไม่มีรายการมาสายในช่วงนี้",
+  },
+  activity: {
+    title: "ประวัติเข้าร่วมกิจกรรม",
+    subtitle: "Activity Attendance Log",
+    emptyText: "ไม่มีรายการกิจกรรมในช่วงนี้",
+  },
+  all: {
+    title: "รายการเข้าเรียนทั้งหมด",
+    subtitle: "All Attendance & Leave Records",
+    emptyText: "ยังไม่มีข้อมูลในช่วงเวลาที่เลือก",
+  },
+};
 
 export default function StudentSummaryPage() {
   const router = useRouter();
@@ -337,11 +456,30 @@ export default function StudentSummaryPage() {
   const [activeTerm, setActiveTerm] = useState<SchoolTerm>(() => defaultThaiTerm());
   const [summaryScope, setSummaryScope] = useState<"term" | "month">("term");
   const [month, setMonth] = useState(monthKey(new Date()));
+  const [tableFilter, setTableFilter] = useState<TableFilter>("exceptions");
+  const [tablePage, setTablePage] = useState(1);
   const [limitInfo, setLimitInfo] = useState<{
     max: number | null;
     absent: number;
     termName: string;
   } | null>(null);
+
+  useEffect(() => {
+    setTablePage(1);
+  }, [tableFilter, summaryScope, month]);
+
+  const selectCardFilter = (
+    filter: Exclude<TableFilter, "exceptions">,
+    options?: { force?: boolean; scroll?: boolean },
+  ) => {
+    setTableFilter((prev) => (!options?.force && prev === filter ? "exceptions" : filter));
+    setTablePage(1);
+    if (options?.scroll || (typeof window !== "undefined" && window.innerWidth < 1024)) {
+      setTimeout(() => {
+        document.getElementById("records")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }, 30);
+    }
+  };
 
   const load = async (code: string, ym: string) =>
     fetchMyHistory(code, ym);
@@ -515,41 +653,133 @@ export default function StudentSummaryPage() {
     activity: "",
   };
 
-  // รายการที่ไม่ปกติ: ขาด/สาย/กิจกรรม + ใบลาทั้งหมด
-  const exceptions = useMemo(() => {
-    const rows: Array<{
-      key: string;
-      date: string;
-      dateLabel: string;
-      type: string;
-      detail: string;
-      proof: string;
-      status: "approved" | "pending" | "rejected";
-      statusLabel: string;
-    }> = [];
-    activeAtt.forEach((a, i) => {
-      if (a.status === "absent") {
-        rows.push({ key: `a-${i}`, date: a.date, dateLabel: fmtDate(a.date), type: "ขาดเรียน", detail: "ไม่ปรากฏตัว", proof: "-", status: "pending", statusLabel: "รอดำเนินการ" });
+  // รายการประวัติแบบครบทุกหมวด (ตัดวันเสาร์-อาทิตย์และวันซ้ำให้สอดคล้องกับสูตรบนการ์ด)
+  const allLogRows = useMemo(() => {
+    const rows: LogRow[] = [];
+    const checkInByDate = new Map<string, { check_in_at: string | null; period_no: number | null }>();
+    for (const a of att) {
+      if (a.date && !checkInByDate.has(a.date)) {
+        checkInByDate.set(a.date, { check_in_at: a.check_in_at, period_no: a.period_no });
+      }
+    }
+
+    const dedupedAttMap = new Map<string, (typeof activeAtt)[number]>();
+    for (const a of filterAttendanceByRange(activeAtt, scopeFrom, scopeTo)) {
+      if (!a.date || isWeekend(a.date)) continue;
+      if (!dedupedAttMap.has(a.date)) {
+        dedupedAttMap.set(a.date, a);
+      }
+    }
+
+    dedupedAttMap.forEach((a) => {
+      const meta = checkInByDate.get(a.date);
+      const timeStr = fmtTime(a.check_in_at ?? meta?.check_in_at);
+      const periodNo = a.period_no ?? meta?.period_no;
+      if (a.status === "present") {
+        const baseDetail = timeStr ? `เช็กชื่อเวลา ${timeStr} น.` : "เช็กชื่อเข้าเรียนปกติ";
+        rows.push({
+          key: `att-${a.date}`,
+          category: "present",
+          sortDate: a.date,
+          dateLabel: fmtDate(a.date),
+          type: "มาเรียน",
+          typeColor: LOG_TYPE_COLOR.present,
+          detail: periodNo ? `${baseDetail} (คาบที่ ${periodNo})` : baseDetail,
+          proof: "-",
+          status: "approved",
+          statusLabel: "เข้าเรียนแล้ว",
+        });
+      } else if (a.status === "absent") {
+        rows.push({
+          key: `att-${a.date}`,
+          category: "absent",
+          sortDate: a.date,
+          dateLabel: fmtDate(a.date),
+          type: "ขาดเรียน",
+          typeColor: LOG_TYPE_COLOR.absent,
+          detail: "ไม่ปรากฏตัว",
+          proof: "-",
+          status: "pending",
+          statusLabel: "รอดำเนินการ",
+        });
       } else if (a.status === "late") {
-        rows.push({ key: `a-${i}`, date: a.date, dateLabel: fmtDate(a.date), type: "มาสาย", detail: "สแกนหน้าตอนสาย", proof: "-", status: "approved", statusLabel: "อนุมัติแล้ว" });
+        rows.push({
+          key: `att-${a.date}`,
+          category: "late",
+          sortDate: a.date,
+          dateLabel: fmtDate(a.date),
+          type: "มาสาย",
+          typeColor: LOG_TYPE_COLOR.late,
+          detail: timeStr ? `สแกนหน้าตอนสาย (${timeStr} น.)` : "สแกนหน้าตอนสาย",
+          proof: "-",
+          status: "approved",
+          statusLabel: "บันทึกแล้ว",
+        });
       } else if (a.status === "activity") {
-        rows.push({ key: `a-${i}`, date: a.date, dateLabel: fmtDate(a.date), type: "กิจกรรม", detail: "เข้าร่วมกิจกรรม", proof: "-", status: "approved", statusLabel: "อนุมัติแล้ว" });
+        rows.push({
+          key: `att-${a.date}`,
+          category: "activity",
+          sortDate: a.date,
+          dateLabel: fmtDate(a.date),
+          type: "กิจกรรม",
+          typeColor: LOG_TYPE_COLOR.activity,
+          detail: "เข้าร่วมกิจกรรม",
+          proof: "-",
+          status: "approved",
+          statusLabel: "เข้าร่วมแล้ว",
+        });
       }
     });
-    activeLeaves.forEach((l, i) => {
+
+    filterLeavesByRange(activeLeaves, scopeFrom, scopeTo).forEach((l, i) => {
+      const leaveTo = l.date_to || l.date_from;
+      const clampedStart = l.date_from < scopeFrom ? scopeFrom : l.date_from;
+      const clampedEnd = leaveTo > scopeTo ? scopeTo : leaveTo;
+      const { totalWeekdays, countedWeekdays } = countWeekdaysInRange(
+        clampedStart,
+        clampedEnd,
+        dedupedAttMap,
+      );
+      const isMultiDay = Boolean(l.date_to && l.date_to !== l.date_from);
+      const cleanReason = l.reason && l.reason.trim() && l.reason.trim() !== "-" ? l.reason.trim() : "";
+
+      let detail = cleanReason || "-";
+      if (isMultiDay && totalWeekdays > 0) {
+        const rangeNote =
+          countedWeekdays < totalWeekdays
+            ? `ช่วง ${totalWeekdays} วันทำการ (นับวันลา ${countedWeekdays} วัน)`
+            : `${totalWeekdays} วันทำการ`;
+        detail = cleanReason ? `${cleanReason} · ${rangeNote}` : rangeNote;
+      }
+
       rows.push({
-        key: `l-${i}`,
-        date: l.date_from,
-        dateLabel: fmtDate(l.date_from),
+        key: `lv-${l.date_from}-${leaveTo}-${i}`,
+        category: "leave",
+        sortDate: l.date_from,
+        dateLabel: fmtDateRange(l.date_from, l.date_to),
         type: LEAVE_TYPE_LABEL[l.type as LeaveType] ?? "ลาอื่นๆ",
-        detail: l.reason ?? "-",
+        typeColor: LOG_TYPE_COLOR.leave,
+        detail,
         proof: "-",
         status: l.status === "approved" ? "approved" : l.status === "rejected" ? "rejected" : "pending",
         statusLabel: l.status === "approved" ? "อนุมัติแล้ว" : l.status === "rejected" ? "ปฏิเสธ" : "รอดำเนินการ",
       });
     });
-    return rows.sort((a, b) => b.date.localeCompare(a.date));
-  }, [activeAtt, activeLeaves]);
+
+    return rows.sort((a, b) => b.sortDate.localeCompare(a.sortDate));
+  }, [att, activeAtt, activeLeaves, scopeFrom, scopeTo]);
+
+  const filteredRows = useMemo(() => {
+    if (tableFilter === "exceptions") return allLogRows.filter((r) => r.category !== "present");
+    if (tableFilter === "all") return allLogRows;
+    return allLogRows.filter((r) => r.category === tableFilter);
+  }, [allLogRows, tableFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / TABLE_PAGE_SIZE));
+  const safePage = Math.min(tablePage, totalPages);
+  const pageStart = (safePage - 1) * TABLE_PAGE_SIZE;
+  const pagedRows = filteredRows.slice(pageStart, pageStart + TABLE_PAGE_SIZE);
+  const currentTableMeta = TABLE_META[tableFilter];
 
   const shiftMonth = (delta: number) => {
     const d = new Date(calY, (calM ?? 1) - 1 + delta, 1);
@@ -576,21 +806,83 @@ export default function StudentSummaryPage() {
     );
   }
 
-  const statCards = [
-    { label: "มาเรียน", eng: "Present", value: present, unit: "วัน", num: "text-[#1e8e3e]", icon: <CheckCircleIcon className="h-6 w-6 text-[#1e8e3e]" />, sub: null as string | null },
-    { label: "ขาดเรียน", eng: "Absent", value: absent, unit: "วัน", num: "text-[#c62828]", icon: <AlertCircleIcon className="h-6 w-6 text-[#c62828]" />, sub: null },
+  const statCards: Array<{
+    filterKey: Exclude<TableFilter, "exceptions">;
+    label: string;
+    eng: string;
+    value: number;
+    num: string;
+    activeClass: string;
+    badgeClass: string;
+    icon: React.ReactNode;
+    sub: string | null;
+  }> = [
     {
+      filterKey: "present",
+      label: "มาเรียน",
+      eng: "Present",
+      value: present,
+      num: "text-[#1e8e3e]",
+      activeClass: "border-[#1e8e3e] bg-[#f3fbf5] ring-2 ring-[#1e8e3e]/80",
+      badgeClass: "bg-[#e6f4ea] text-[#166c2e]",
+      icon: <CheckCircleIcon className="h-6 w-6 text-[#1e8e3e]" />,
+      sub: null,
+    },
+    {
+      filterKey: "absent",
+      label: "ขาดเรียน",
+      eng: "Absent",
+      value: absent,
+      num: "text-[#c62828]",
+      activeClass: "border-[#c62828] bg-[#fef6f6] ring-2 ring-[#c62828]/80",
+      badgeClass: "bg-[#fdecec] text-[#c62828]",
+      icon: <AlertCircleIcon className="h-6 w-6 text-[#c62828]" />,
+      sub: null,
+    },
+    {
+      filterKey: "leave",
       label: "ลาเรียน",
       eng: "Leave",
       value: leaveDays,
-      unit: "วัน",
       num: "text-[#2474c6]",
+      activeClass: "border-[#2474c6] bg-[#f3f8fe] ring-2 ring-[#2474c6]/80",
+      badgeClass: "bg-[#e8f2fc] text-[#1a5da3]",
       icon: <ReportIcon className="h-6 w-6 text-[#2474c6]" />,
       sub: `ป่วย ${sickDays} / กิจ ${personalDays} / อื่นๆ ${otherLeaveDays}${leaveRequestsCount > 0 ? ` (${leaveRequestsCount} ใบลา)` : ""}`,
     },
-    { label: "มาสาย", eng: "Late", value: late, unit: "วัน", num: "text-[#e69500]", icon: <ClockIcon className="h-6 w-6 text-[#e69500]" />, sub: late >= 3 ? `เทียบเท่าขาด ${lateDeduction} วัน` : null },
-    { label: "กิจกรรม", eng: "Activity", value: activity, unit: "วัน", num: "text-[#00897b]", icon: <ScanIcon className="h-6 w-6 text-[#00897b]" />, sub: null },
-    { label: "รวมวันเรียนสะสม", eng: "Total Days", value: total, unit: "วัน", num: "text-[#5b6b82]", icon: null, sub: summaryScope === "term" ? activeTerm.name : monthLabel(month) },
+    {
+      filterKey: "late",
+      label: "มาสาย",
+      eng: "Late",
+      value: late,
+      num: "text-[#e69500]",
+      activeClass: "border-[#e69500] bg-[#fffaf0] ring-2 ring-[#e69500]/80",
+      badgeClass: "bg-[#fef6ec] text-[#b4690e]",
+      icon: <ClockIcon className="h-6 w-6 text-[#e69500]" />,
+      sub: late >= 3 ? `เทียบเท่าขาด ${lateDeduction} วัน` : null,
+    },
+    {
+      filterKey: "activity",
+      label: "กิจกรรม",
+      eng: "Activity",
+      value: activity,
+      num: "text-[#00897b]",
+      activeClass: "border-[#00897b] bg-[#f2fbfa] ring-2 ring-[#00897b]/80",
+      badgeClass: "bg-[#e4f5f3] text-[#00695c]",
+      icon: <ScanIcon className="h-6 w-6 text-[#00897b]" />,
+      sub: null,
+    },
+    {
+      filterKey: "all",
+      label: "รวมวันเรียนสะสม",
+      eng: "Total Days",
+      value: total,
+      num: "text-[#5b6b82]",
+      activeClass: "border-[#16233a] bg-[#f4f7fb] ring-2 ring-[#16233a]/70",
+      badgeClass: "bg-[#e6ecf4] text-[#16233a]",
+      icon: null,
+      sub: summaryScope === "term" ? activeTerm.name : monthLabel(month),
+    },
   ];
 
   return (
@@ -653,24 +945,46 @@ export default function StudentSummaryPage() {
           </Card>
 
           <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3 xl:grid-cols-3 2xl:grid-cols-6">
-            {statCards.map((c) => (
-              <Card key={c.label} className="flex min-h-[118px] flex-col justify-between p-3.5">
-                <div className="flex items-start justify-between gap-1">
-                  <p className="text-[14px] font-bold leading-tight text-[#16233a]">
-                    {c.label}
-                    <span className="block text-[11.5px] font-medium text-[#5b6b82]">{c.eng}</span>
-                  </p>
-                  {c.icon}
-                </div>
-                <div>
-                  <p className={cn("text-[30px] font-bold leading-none", c.num)}>
-                    {c.value} <span className="text-[16px] font-semibold">วัน</span>
-                  </p>
-                  {c.sub ? <p className="mt-1 text-[12px] text-[#5b6b82]">{c.sub}</p> : null}
-                </div>
-              </Card>
-            ))}
+            {statCards.map((c) => {
+              const isActive = tableFilter === c.filterKey;
+              return (
+                <button
+                  key={c.label}
+                  type="button"
+                  aria-pressed={isActive}
+                  onClick={() => selectCardFilter(c.filterKey)}
+                  className={cn(
+                    "flex min-h-[118px] cursor-pointer flex-col justify-between rounded-xl border p-3.5 text-left shadow-[0_2px_10px_rgba(16,32,64,.05)] transition-all hover:-translate-y-0.5 hover:border-[#b7c7dc] hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2474c6]",
+                    isActive ? c.activeClass : "border-[#e4eaf3] bg-white",
+                  )}
+                >
+                  <div className="flex w-full items-start justify-between gap-1">
+                    <p className="text-[14px] font-bold leading-tight text-[#16233a]">
+                      {c.label}
+                      <span className="block text-[11.5px] font-medium text-[#5b6b82]">{c.eng}</span>
+                    </p>
+                    <div className="flex shrink-0 flex-col items-end gap-1">
+                      {c.icon}
+                      {isActive ? (
+                        <span className={cn("rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none", c.badgeClass)}>
+                          กำลังดู
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div>
+                    <p className={cn("text-[30px] font-bold leading-none", c.num)}>
+                      {c.value} <span className="text-[16px] font-semibold">วัน</span>
+                    </p>
+                    {c.sub ? <p className="mt-1 text-[12px] text-[#5b6b82]">{c.sub}</p> : null}
+                  </div>
+                </button>
+              );
+            })}
           </div>
+          <p className="mt-1.5 text-[12px] text-[#5b6b82]">
+            แตะหรือคลิกการ์ดแต่ละใบเพื่อดูรายละเอียดในตารางด้านล่าง
+          </p>
         </div>
 
         {/* ปุ่มขวา */}
@@ -689,8 +1003,13 @@ export default function StudentSummaryPage() {
           </button>
           <button
             type="button"
-            onClick={() => document.getElementById("summary-top")?.scrollIntoView({ behavior: "smooth" })}
-            className="min-h-[52px] flex-1 rounded-md border border-[#d8e0ec] bg-[#eef3f9] px-3 py-2 text-[14.5px] font-bold leading-snug text-[#5b6b82] hover:bg-[#e4ecf5] lg:w-full lg:flex-none"
+            onClick={() => selectCardFilter("all", { force: true, scroll: true })}
+            className={cn(
+              "min-h-[52px] flex-1 rounded-md border px-3 py-2 text-[14.5px] font-bold leading-snug transition-colors lg:w-full lg:flex-none",
+              tableFilter === "all"
+                ? "border-[#16233a] bg-[#16233a] text-white"
+                : "border-[#d8e0ec] bg-[#eef3f9] text-[#5b6b82] hover:bg-[#e4ecf5]",
+            )}
           >
             รวมวันเรียนสะสม
             <span className="block text-[11.5px] font-medium">(Total Days)</span>
@@ -757,44 +1076,118 @@ export default function StudentSummaryPage() {
         </Card>
 
         <Card className="p-4">
-          <CardTitle>รายการที่ไม่ปกติ</CardTitle>
-          <p className="mb-2 text-[12.5px] text-[#5b6b82]">Non-Attendance &amp; Exception Log</p>
-          {exceptions.length === 0 ? (
+          <div className="mb-2 flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle>{currentTableMeta.title}</CardTitle>
+                <span className="rounded-full bg-[#eef3f9] px-2 py-0.5 text-[11.5px] font-bold text-[#334155]">
+                  {filteredRows.length} รายการ
+                </span>
+              </div>
+              <p className="text-[12.5px] text-[#5b6b82]">
+                {currentTableMeta.subtitle}
+                {tableFilter === "leave" && leaveRequestsCount > 0
+                  ? ` · ${leaveRequestsCount} ใบลา (อนุมัติแล้ว ${leaveDays} วันทำการ)`
+                  : ""}
+              </p>
+            </div>
+            {tableFilter !== "exceptions" ? (
+              <button
+                type="button"
+                onClick={() => setTableFilter("exceptions")}
+                className="rounded-full border border-[#d8e0ec] bg-[#f4f7fb] px-2.5 py-1 text-[12px] font-semibold text-[#334155] hover:bg-[#e7eef7]"
+              >
+                ↺ ดูรายการที่ไม่ปกติ
+              </button>
+            ) : null}
+          </div>
+
+          {filteredRows.length === 0 ? (
             <p className="py-6 text-center text-[14px] text-[#5b6b82]">
-              {total === 0 ? (summaryScope === "term" ? "ภาคเรียนนี้ยังไม่มีข้อมูล" : "เดือนนี้ยังไม่มีข้อมูล") : "ไม่มีรายการผิดปกติ — ดีมาก!"}
+              {total === 0
+                ? summaryScope === "term"
+                  ? "ภาคเรียนนี้ยังไม่มีข้อมูล"
+                  : "เดือนนี้ยังไม่มีข้อมูล"
+                : currentTableMeta.emptyText}
             </p>
           ) : (
-            <div className="slim-scroll -mx-4 overflow-x-auto px-4 sm:-mx-5 sm:px-5">
-              <table className="w-full min-w-[560px] border-collapse text-left">
-                <thead>
-                  <tr className="text-[13px] font-bold text-[#16233a]">
-                    <th className="py-2 pr-3">วันที่</th>
-                    <th className="py-2 pr-3">ประเภท</th>
-                    <th className="py-2 pr-3">รายละเอียด</th>
-                    <th className="py-2 pr-3">หลักฐาน</th>
-                    <th className="py-2 text-right">สถานะ</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {exceptions.map((r) => (
-                    <tr key={r.key} className="border-t border-[#eef2f7] align-middle">
-                      <td className="whitespace-nowrap py-2 pr-3 text-[13.5px] text-[#16233a]">{r.dateLabel}</td>
-                      <td className="whitespace-nowrap py-2 pr-3 text-[13.5px] font-semibold text-[#2474c6]">{r.type}</td>
-                      <td className="whitespace-nowrap py-2 pr-3 text-[13.5px] text-[#16233a]">{r.detail}</td>
-                      <td className="whitespace-nowrap py-2 pr-3 text-[13.5px] text-[#5b6b82]">{r.proof}</td>
-                      <td className="whitespace-nowrap py-2 text-right">
-                        <span className={cn(
-                          "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12.5px] font-bold",
-                          r.status === "approved" ? "bg-[#e6f4ea] text-[#166c2e]" : "bg-[#fef6ec] text-[#e65100]",
-                        )}>
-                          {r.status === "approved" ? "✓" : "!"} {r.statusLabel}
-                        </span>
-                      </td>
+            <>
+              <div className="slim-scroll -mx-4 overflow-x-auto px-4 sm:-mx-5 sm:px-5">
+                <table className="w-full min-w-[560px] border-collapse text-left">
+                  <thead>
+                    <tr className="text-[13px] font-bold text-[#16233a]">
+                      <th className="py-2 pr-3">วันที่</th>
+                      <th className="py-2 pr-3">ประเภท</th>
+                      <th className="py-2 pr-3">รายละเอียด</th>
+                      <th className="py-2 pr-3">หลักฐาน</th>
+                      <th className="py-2 text-right">สถานะ</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {pagedRows.map((r) => (
+                      <tr key={r.key} className="border-t border-[#eef2f7] align-middle">
+                        <td className="whitespace-nowrap py-2.5 pr-3 text-[13.5px] text-[#16233a]">
+                          {r.dateLabel}
+                        </td>
+                        <td className={cn("whitespace-nowrap py-2.5 pr-3 text-[13.5px] font-semibold", r.typeColor)}>
+                          {r.type}
+                        </td>
+                        <td className="py-2.5 pr-3 text-[13.5px] text-[#16233a]">
+                          {r.detail}
+                        </td>
+                        <td className="whitespace-nowrap py-2.5 pr-3 text-[13.5px] text-[#5b6b82]">
+                          {r.proof}
+                        </td>
+                        <td className="whitespace-nowrap py-2.5 text-right">
+                          <span
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12.5px] font-bold",
+                              r.status === "approved"
+                                ? "bg-[#e6f4ea] text-[#166c2e]"
+                                : r.status === "rejected"
+                                  ? "bg-[#fdecec] text-[#c62828]"
+                                  : "bg-[#fef6ec] text-[#e65100]",
+                            )}
+                          >
+                            {r.status === "approved" ? "✓" : r.status === "rejected" ? "✕" : "!"} {r.statusLabel}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#eef2f7] pt-2.5 text-[12.5px] text-[#5b6b82]">
+                <span>
+                  แสดง {pageStart + 1}–{Math.min(pageStart + TABLE_PAGE_SIZE, filteredRows.length)} จาก{" "}
+                  {filteredRows.length} รายการ
+                </span>
+                {totalPages > 1 ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={safePage <= 1}
+                      onClick={() => setTablePage((p) => Math.max(1, p - 1))}
+                      className="rounded-md border border-[#d8e0ec] bg-white px-2.5 py-1 font-semibold text-[#16233a] hover:bg-[#f4f7fb] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      ‹ ก่อนหน้า
+                    </button>
+                    <span className="px-2 font-semibold text-[#16233a]">
+                      หน้า {safePage} / {totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPages}
+                      onClick={() => setTablePage((p) => Math.min(totalPages, p + 1))}
+                      className="rounded-md border border-[#d8e0ec] bg-white px-2.5 py-1 font-semibold text-[#16233a] hover:bg-[#f4f7fb] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      ถัดไป ›
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            </>
           )}
         </Card>
       </div>
