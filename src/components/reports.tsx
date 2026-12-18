@@ -15,7 +15,7 @@ import {
 } from "@/components/icons";
 import { Avatar, Card, CardTitle, DonutChart, Modal, UIButton } from "@/components/ui";
 import { StudentDetail } from "@/components/student-detail";
-import { StudentAttendanceReportModal, type StudentReportData, type StudentSummaryStats } from "@/components/student-attendance-report-modal";
+import { StudentAttendanceReportModal, type StudentReportData } from "@/components/student-attendance-report-modal";
 import { FaceEnrollModal } from "@/components/face-enroll";
 import type { Student } from "@/data/students";
 import {
@@ -38,6 +38,7 @@ import {
     fillAbsentForLeave,
     markActivity,
     todayStr as dbToday,
+    type AttendanceRow,
     type DayRecord,
     type RangeSummaryRow,
     type SessionInfo,
@@ -65,6 +66,16 @@ import { cn } from "@/lib/cn";
 import { fetchPendingDisputes, resolveDispute, type StudentDispute } from "@/lib/disputes";
 import { playSuccessChime } from "@/lib/sound";
 import { defaultThaiTerm, fetchTerms, type SchoolTerm } from "@/lib/terms";
+import {
+  computeAttendanceSummary,
+  currentMonthKey,
+  filterAttendanceByRange,
+  filterLeavesByRange,
+  formatThaiDateRange,
+  formatThaiMonth,
+  monthDateRange,
+  type PeriodMode,
+} from "@/lib/attendance-summary";
 
 /* ---------- CSV export (เปิดใน Excel ได้, รองรับภาษาไทย) ---------- */
 function downloadReportsCsv(filename: string, rows: ReportRow[]) {
@@ -320,6 +331,7 @@ export default function ReportsPage() {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`;
   })();
+  const [terms, setTerms] = useState<SchoolTerm[]>(() => [defaultThaiTerm()]);
   const [currentTerm, setCurrentTerm] = useState<SchoolTerm>(() => defaultThaiTerm());
   const [rangeFrom, setRangeFrom] = useState(() => defaultThaiTerm().startsOn);
   const [rangeTo, setRangeTo] = useState(dbToday());
@@ -332,10 +344,13 @@ export default function ReportsPage() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const terms = await fetchTerms();
-      const found = terms?.find((t) => t.isCurrent) ?? null;
-      if (cancelled || !found) return;
+      const ts = await fetchTerms();
+      if (cancelled || !ts || ts.length === 0) return;
+      setTerms(ts);
+      const found = ts.find((t) => t.isCurrent) ?? ts[0];
+      if (!found) return;
       setCurrentTerm(found);
+      setIndTermId(found.id);
       if (!rangeFromEditedRef.current) {
         setRangeFrom(found.startsOn);
       }
@@ -373,70 +388,72 @@ export default function ReportsPage() {
   /* ---------- สรุปรายบุคคล (Individual Summary) ---------- */
   const [individualStudentCode, setIndividualStudentCode] = useState<string>("");
   const [printReportStudent, setPrintReportStudent] = useState<StudentReportData | null>(null);
-  const [individualStats, setIndividualStats] = useState<StudentSummaryStats | null>(null);
-  const individualLoading = Boolean(individualStudentCode && !individualStats);
+  const [individualAttendance, setIndividualAttendance] = useState<AttendanceRow[] | null>(null);
+  const [individualLeaves, setIndividualLeaves] = useState<LeaveItem[] | null>(null);
+  const [indPeriodMode, setIndPeriodMode] = useState<PeriodMode>("term");
+  const [indTermId, setIndTermId] = useState<string>(() => defaultThaiTerm().id);
+  const [indMonth, setIndMonth] = useState<string>(() => currentMonthKey());
 
   useEffect(() => {
     if (!individualStudentCode) return;
     let cancelled = false;
     (async () => {
       const [att, lv] = await Promise.all([
-        fetchStudentAttendance(individualStudentCode, 100),
+        fetchStudentAttendance(individualStudentCode, 300),
         fetchStudentLeaves(individualStudentCode),
       ]);
       if (cancelled) return;
-      const present = (att || []).filter((a) => a.status === "present").length;
-      const late = (att || []).filter((a) => a.status === "late").length;
-      const activity = (att || []).filter((a) => a.status === "activity").length;
-      const absent = (att || []).filter((a) => a.status === "absent").length;
-      const approvedLeaves = (lv || []).filter((l) => l.status === "approved");
-      const sickCount = approvedLeaves.filter((l) => l.type === "sick").length;
-      const personalCount = approvedLeaves.filter((l) => l.type === "personal").length;
-      const otherCount = approvedLeaves.filter((l) => l.type === "other").length;
-
-      let leaveDays = 0;
-      for (const l of approvedLeaves) {
-        if (l.dateFrom && l.dateTo) {
-          const cur = new Date(`${l.dateFrom}T00:00:00`);
-          const end = new Date(`${l.dateTo}T00:00:00`);
-          let cnt = 0;
-          let g = 0;
-          while (cur <= end && g++ < 60) {
-            const day = cur.getDay();
-            if (day !== 0 && day !== 6) cnt++;
-            cur.setDate(cur.getDate() + 1);
-          }
-          leaveDays += cnt || 1;
-        } else {
-          leaveDays += 1;
-        }
-      }
-      const lateDeduction = Math.floor(late / 3);
-      const effectiveAbsences = absent + lateDeduction;
-      const totalDays = present + late + activity + absent + leaveDays;
-      const attended = Math.max(0, present + late + activity - lateDeduction);
-      const pct = totalDays > 0 ? Math.round((attended / totalDays) * 1000) / 10 : 0;
-      const passed = totalDays > 0 && pct >= 80;
-      setIndividualStats({
-        present,
-        late,
-        activity,
-        absent,
-        effectiveAbsences,
-        lateDeductionDays: lateDeduction,
-        leave: approvedLeaves.length,
-        sickCount,
-        personalCount,
-        otherCount,
-        totalDays,
-        pct,
-        passed,
-      });
+      setIndividualAttendance(att ?? []);
+      setIndividualLeaves(lv ?? []);
     })();
     return () => {
       cancelled = true;
     };
   }, [individualStudentCode]);
+
+  const { indPeriodFrom, indPeriodTo, indPeriodLabel } = useMemo(() => {
+    if (indPeriodMode === "term") {
+      const t = terms.find((x) => x.id === indTermId) ?? terms[0] ?? currentTerm;
+      return {
+        indPeriodFrom: t.startsOn,
+        indPeriodTo: t.endsOn,
+        indPeriodLabel: `${t.name} (${formatThaiDateRange(t.startsOn, t.endsOn)})`,
+      };
+    }
+    if (indPeriodMode === "month") {
+      const range = monthDateRange(indMonth);
+      return {
+        indPeriodFrom: range.from,
+        indPeriodTo: range.to,
+        indPeriodLabel: `เดือน${formatThaiMonth(indMonth)}`,
+      };
+    }
+    return {
+      indPeriodFrom: null,
+      indPeriodTo: null,
+      indPeriodLabel: "ทั้งหมด (ทุกภาคเรียน)",
+    };
+  }, [indPeriodMode, terms, indTermId, indMonth, currentTerm]);
+
+  const indFilteredAtt = useMemo(
+    () => (individualAttendance ? filterAttendanceByRange(individualAttendance, indPeriodFrom, indPeriodTo) : null),
+    [individualAttendance, indPeriodFrom, indPeriodTo],
+  );
+  const indFilteredLeaves = useMemo(
+    () => (individualLeaves ? filterLeavesByRange(individualLeaves, indPeriodFrom, indPeriodTo) : null),
+    [individualLeaves, indPeriodFrom, indPeriodTo],
+  );
+  const individualStats = useMemo(() => {
+    if (!individualAttendance || !individualLeaves) return null;
+    return computeAttendanceSummary({
+      attendance: individualAttendance,
+      leaves: individualLeaves,
+      from: indPeriodFrom,
+      to: indPeriodTo,
+    });
+  }, [individualAttendance, individualLeaves, indPeriodFrom, indPeriodTo]);
+
+  const individualLoading = Boolean(individualStudentCode && !individualStats);
 
   const selectedIndividualStudent = useMemo(() => {
     if (!individualStudentCode) return null;
@@ -1188,7 +1205,8 @@ export default function ReportsPage() {
                   setRangeRows(null);
                   setRangeNotice("");
                   setIndividualStudentCode("");
-                  setIndividualStats(null);
+                  setIndividualAttendance(null);
+                  setIndividualLeaves(null);
                 }}
                 className="h-10 w-full appearance-none rounded-lg border border-[#d8e0ec] bg-white pl-3 pr-9 text-[14px] text-[#16233a] focus:border-[#2474c6] focus:outline-none"
               >
@@ -2071,7 +2089,8 @@ export default function ReportsPage() {
                     onChange={(e) => {
                       const next = e.target.value;
                       setIndividualStudentCode(next);
-                      if (!next) setIndividualStats(null);
+                      setIndividualAttendance(null);
+                      setIndividualLeaves(null);
                     }}
                     className="h-10 w-full appearance-none rounded-lg border border-[#d8e0ec] bg-white pl-3 pr-9 text-[14px] text-[#16233a] focus:border-[#2474c6] focus:outline-none"
                   >
@@ -2139,6 +2158,62 @@ export default function ReportsPage() {
                   </button>
                 </div>
 
+                {/* ตัวกรองช่วงเวลา: รายภาคเรียน / รายเดือน / ทั้งหมด */}
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-2 border border-[#eef2f7]">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="inline-flex rounded-md border border-[#d8e0ec] bg-[#f8fafc] p-0.5 text-[12px]">
+                      {(
+                        [
+                          { id: "term", label: "รายภาคเรียน" },
+                          { id: "month", label: "รายเดือน" },
+                          { id: "all", label: "ทั้งหมด" },
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setIndPeriodMode(m.id)}
+                          className={cn(
+                            "rounded px-2.5 py-1 font-bold transition-colors",
+                            indPeriodMode === m.id
+                              ? "bg-[#16233a] text-white"
+                              : "text-[#5b6b82] hover:text-[#16233a]",
+                          )}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                    {indPeriodMode === "term" ? (
+                      <select
+                        aria-label="เลือกภาคเรียนสรุปรายบุคคล"
+                        value={indTermId}
+                        onChange={(e) => setIndTermId(e.target.value)}
+                        className="h-8 rounded-md border border-[#d8e0ec] bg-white px-2 text-[12.5px] font-semibold text-[#16233a] focus:border-[#2474c6] focus:outline-none"
+                      >
+                        {terms.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name}{t.isCurrent ? " (ปัจจุบัน)" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    ) : indPeriodMode === "month" ? (
+                      <input
+                        type="month"
+                        aria-label="เลือกเดือนสรุปรายบุคคล"
+                        value={indMonth}
+                        onChange={(e) => {
+                          if (e.target.value) setIndMonth(e.target.value);
+                        }}
+                        className="h-8 rounded-md border border-[#d8e0ec] bg-white px-2 text-[12.5px] font-semibold text-[#16233a] focus:border-[#2474c6] focus:outline-none"
+                      />
+                    ) : null}
+                  </div>
+                  <span className="text-[11.5px] font-medium text-[#5b6b82]">
+                    {indPeriodLabel}
+                  </span>
+                </div>
+
                 {individualLoading ? (
                   <p className="py-6 text-center text-[13.5px] text-[#5b6b82]">กำลังโหลดสรุปรายบุคคล...</p>
                 ) : (
@@ -2163,13 +2238,14 @@ export default function ReportsPage() {
                       <div className="flex flex-col items-center justify-center rounded-xl border border-sky-200 bg-sky-50/70 p-2.5 text-center">
                         <span className="text-[12px] font-bold text-sky-800">ลาเรียน</span>
                         <span className="my-0.5 text-[24px] font-black text-sky-600">
-                          {individualStats ? individualStats.leave : 0}
+                          {individualStats ? individualStats.leaveDays : 0}
                         </span>
                         <span
                           className="text-[10px] text-sky-700"
-                          title={`ป่วย ${individualStats?.sickCount ?? 0} / กิจ ${individualStats?.personalCount ?? 0} / อื่นๆ ${individualStats?.otherCount ?? 0}`}
+                          title={`ป่วย ${individualStats?.sickCount ?? 0} วัน / กิจ ${individualStats?.personalCount ?? 0} วัน / อื่นๆ ${individualStats?.otherCount ?? 0} วัน (${individualStats?.leaveRequestsCount ?? 0} ใบลา)`}
                         >
-                          ป่วย {individualStats?.sickCount ?? 0} · กิจ {individualStats?.personalCount ?? 0}
+                          วัน · ป่วย {individualStats?.sickCount ?? 0} · กิจ {individualStats?.personalCount ?? 0}
+                          {individualStats?.leaveRequestsCount ? ` (${individualStats.leaveRequestsCount} ใบ)` : ""}
                         </span>
                       </div>
                       <div className="flex flex-col items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50/70 p-2.5 text-center">
@@ -2566,7 +2642,10 @@ export default function ReportsPage() {
         open={Boolean(printReportStudent)}
         onClose={() => setPrintReportStudent(null)}
         student={printReportStudent}
+        periodLabel={printReportStudent?.code === individualStudentCode ? indPeriodLabel : undefined}
         preloadedSummary={printReportStudent?.code === individualStudentCode ? individualStats : null}
+        preloadedAttendance={printReportStudent?.code === individualStudentCode ? indFilteredAtt : null}
+        preloadedLeaves={printReportStudent?.code === individualStudentCode ? indFilteredLeaves : null}
       />
       {/* ลงทะเบียนใบหน้า */}
       {enrollCode ? (

@@ -26,7 +26,7 @@ import {
   type MyHistory,
   type StudentIdentity,
 } from "@/lib/student";
-import { isWeekend } from "@/lib/attendance";
+import { computeAttendanceSummary, monthDateRange } from "@/lib/attendance-summary";
 import { LEAVE_TYPE_LABEL, type LeaveType } from "@/lib/leaves";
 import {
   defaultThaiTerm,
@@ -429,10 +429,9 @@ export default function StudentSummaryPage() {
     if (summaryScope === "term") {
       return [activeTerm.startsOn, activeTerm.endsOn] as const;
     }
-    const lastDay = new Date(calY, calM ?? 1, 0).getDate();
-    const ym = `${calY}-${String(calM).padStart(2, "0")}`;
-    return [`${ym}-01`, `${ym}-${String(lastDay).padStart(2, "0")}`] as const;
-  }, [summaryScope, activeTerm.startsOn, activeTerm.endsOn, calY, calM]);
+    const range = monthDateRange(month);
+    return [range.from, range.to] as const;
+  }, [summaryScope, activeTerm.startsOn, activeTerm.endsOn, month]);
 
   const {
     present,
@@ -440,73 +439,25 @@ export default function StudentSummaryPage() {
     absent,
     activity,
     leaveDays,
-    sickDays,
-    personalDays,
-    otherLeaveDays,
-    lateDeduction,
-    total,
+    leaveRequestsCount,
+    sickCount: sickDays,
+    personalCount: personalDays,
+    otherCount: otherLeaveDays,
+    lateDeductionDays: lateDeduction,
+    totalDays: total,
     pct,
     passed,
-  } = useMemo(() => {
-    const attByDate = new Map<string, string>();
-    for (const a of activeAtt) {
-      if (!a.date || isWeekend(a.date)) continue;
-      if (!attByDate.has(a.date)) {
-        attByDate.set(a.date, a.status);
-      }
-    }
-    const statuses = [...attByDate.values()];
-    const p = statuses.filter((s) => s === "present").length;
-    const l = statuses.filter((s) => s === "late").length;
-    const ab = statuses.filter((s) => s === "absent").length;
-    const act = statuses.filter((s) => s === "activity").length;
-
-    const approved = activeLeaves.filter((lv) => lv.status === "approved");
-    const countedLeaveDates = new Set<string>();
-    let sick = 0;
-    let personal = 0;
-    let other = 0;
-    for (const lv of approved) {
-      const startIso = lv.date_from < scopeFrom ? scopeFrom : lv.date_from;
-      const endIso = lv.date_to > scopeTo ? scopeTo : lv.date_to;
-      if (startIso > endIso) continue;
-      const cur = new Date(`${startIso}T00:00:00`);
-      const end = new Date(`${endIso}T00:00:00`);
-      let g = 0;
-      while (cur <= end && g++ < 180) {
-        const dow = cur.getDay();
-        if (dow !== 0 && dow !== 6) {
-          const key = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
-          if (!attByDate.has(key) && !countedLeaveDates.has(key)) {
-            countedLeaveDates.add(key);
-            if (lv.type === "sick") sick++;
-            else if (lv.type === "personal") personal++;
-            else other++;
-          }
-        }
-        cur.setDate(cur.getDate() + 1);
-      }
-    }
-    const lvDays = countedLeaveDates.size;
-    const lDeduct = Math.floor(l / 3);
-    const tot = p + l + act + ab + lvDays;
-    const attSum = Math.max(0, p + l + act - lDeduct);
-    const ratio = tot > 0 ? Math.round((attSum / tot) * 1000) / 10 : 0;
-    return {
-      present: p,
-      late: l,
-      absent: ab,
-      activity: act,
-      leaveDays: lvDays,
-      sickDays: sick,
-      personalDays: personal,
-      otherLeaveDays: other,
-      lateDeduction: lDeduct,
-      total: tot,
-      pct: ratio,
-      passed: tot > 0 && ratio >= PASS_THRESHOLD,
-    };
-  }, [activeAtt, activeLeaves, scopeFrom, scopeTo]);
+  } = useMemo(
+    () =>
+      computeAttendanceSummary({
+        attendance: activeAtt,
+        leaves: activeLeaves,
+        from: scopeFrom,
+        to: scopeTo,
+        passThreshold: PASS_THRESHOLD,
+      }),
+    [activeAtt, activeLeaves, scopeFrom, scopeTo],
+  );
 
   // ปฏิทิน: วันที่ → สถานะ (เช็กชื่อก่อน, ใบลาครอบคลุมทีหลัง)
   const dayStatus = useMemo(() => {
@@ -628,7 +579,15 @@ export default function StudentSummaryPage() {
   const statCards = [
     { label: "มาเรียน", eng: "Present", value: present, unit: "วัน", num: "text-[#1e8e3e]", icon: <CheckCircleIcon className="h-6 w-6 text-[#1e8e3e]" />, sub: null as string | null },
     { label: "ขาดเรียน", eng: "Absent", value: absent, unit: "วัน", num: "text-[#c62828]", icon: <AlertCircleIcon className="h-6 w-6 text-[#c62828]" />, sub: null },
-    { label: "ลาเรียน", eng: "Leave", value: leaveDays, unit: "วัน", num: "text-[#2474c6]", icon: <ReportIcon className="h-6 w-6 text-[#2474c6]" />, sub: `ป่วย ${sickDays} / กิจ ${personalDays} / อื่นๆ ${otherLeaveDays}` },
+    {
+      label: "ลาเรียน",
+      eng: "Leave",
+      value: leaveDays,
+      unit: "วัน",
+      num: "text-[#2474c6]",
+      icon: <ReportIcon className="h-6 w-6 text-[#2474c6]" />,
+      sub: `ป่วย ${sickDays} / กิจ ${personalDays} / อื่นๆ ${otherLeaveDays}${leaveRequestsCount > 0 ? ` (${leaveRequestsCount} ใบลา)` : ""}`,
+    },
     { label: "มาสาย", eng: "Late", value: late, unit: "วัน", num: "text-[#e69500]", icon: <ClockIcon className="h-6 w-6 text-[#e69500]" />, sub: late >= 3 ? `เทียบเท่าขาด ${lateDeduction} วัน` : null },
     { label: "กิจกรรม", eng: "Activity", value: activity, unit: "วัน", num: "text-[#00897b]", icon: <ScanIcon className="h-6 w-6 text-[#00897b]" />, sub: null },
     { label: "รวมวันเรียนสะสม", eng: "Total Days", value: total, unit: "วัน", num: "text-[#5b6b82]", icon: null, sub: summaryScope === "term" ? activeTerm.name : monthLabel(month) },

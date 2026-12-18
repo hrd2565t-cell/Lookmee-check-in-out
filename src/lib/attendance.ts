@@ -491,8 +491,8 @@ export async function deleteAttendanceRecord(recordId: string): Promise<boolean>
   }
 }
 
-/** ประวัติเช็กชื่อรายคน (ล่าสุด 100 แถว) — null ถ้าต่อ DB ไม่ได้ */
-export async function fetchStudentAttendance(studentCode: string, limit = 100): Promise<AttendanceRow[] | null> {
+/** ประวัติเช็กชื่อรายคน (ล่าสุด 300 แถว) — null ถ้าต่อ DB ไม่ได้ */
+export async function fetchStudentAttendance(studentCode: string, limit = 300): Promise<AttendanceRow[] | null> {
   if (!isSupabaseConfigured) return null;
   try {
     const { data: st } = await supabase

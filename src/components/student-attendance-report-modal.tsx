@@ -12,6 +12,7 @@ import {
   LEAVE_TYPE_LABEL,
   type LeaveItem,
 } from "@/lib/leaves";
+import { computeAttendanceSummary } from "@/lib/attendance-summary";
 
 export type StudentReportData = {
   code: string;
@@ -28,6 +29,8 @@ export type StudentSummaryStats = {
   effectiveAbsences?: number;
   lateDeductionDays?: number;
   leave: number;
+  leaveDays?: number;
+  leaveRequestsCount?: number;
   sickCount: number;
   personalCount: number;
   otherCount: number;
@@ -58,6 +61,7 @@ export function StudentAttendanceReportModal({
   preloadedSummary,
   preloadedAttendance,
   preloadedLeaves,
+  periodLabel,
 }: {
   open: boolean;
   onClose: () => void;
@@ -65,6 +69,7 @@ export function StudentAttendanceReportModal({
   preloadedSummary?: StudentSummaryStats | null;
   preloadedAttendance?: AttendanceRow[] | null;
   preloadedLeaves?: LeaveItem[] | null;
+  periodLabel?: string;
 }) {
   const [fetchedAttendance, setFetchedAttendance] = useState<AttendanceRow[] | null>(null);
   const [fetchedLeaves, setFetchedLeaves] = useState<LeaveItem[] | null>(null);
@@ -78,7 +83,7 @@ export function StudentAttendanceReportModal({
     let cancelled = false;
     (async () => {
       const [att, lv] = await Promise.all([
-        fetchStudentAttendance(student.code, 150),
+        fetchStudentAttendance(student.code, 300),
         fetchStudentLeaves(student.code),
       ]);
       if (cancelled) return;
@@ -92,60 +97,13 @@ export function StudentAttendanceReportModal({
 
   if (!open || !student) return null;
 
-  // คำนวณสรุปสถิติหากไม่มี preloadedSummary
-  const summary: StudentSummaryStats = preloadedSummary ?? (() => {
-    const att = attendance || [];
-    const lv = leaves || [];
-    const present = att.filter((a) => a.status === "present").length;
-    const late = att.filter((a) => a.status === "late").length;
-    const activity = att.filter((a) => a.status === "activity").length;
-    const absent = att.filter((a) => a.status === "absent").length;
-    const approvedLeaves = lv.filter((l) => l.status === "approved");
-    const sickCount = approvedLeaves.filter((l) => l.type === "sick").length;
-    const personalCount = approvedLeaves.filter((l) => l.type === "personal").length;
-    const otherCount = approvedLeaves.filter((l) => l.type === "other").length;
-
-    let leaveDays = 0;
-    for (const l of approvedLeaves) {
-      if (l.dateFrom && l.dateTo) {
-        const cur = new Date(`${l.dateFrom}T00:00:00`);
-        const end = new Date(`${l.dateTo}T00:00:00`);
-        let cnt = 0;
-        let g = 0;
-        while (cur <= end && g++ < 60) {
-          const day = cur.getDay();
-          if (day !== 0 && day !== 6) cnt++;
-          cur.setDate(cur.getDate() + 1);
-        }
-        leaveDays += cnt || 1;
-      } else {
-        leaveDays += 1;
-      }
-    }
-
-    const lateDeduction = Math.floor(late / 3);
-    const effectiveAbsences = absent + lateDeduction;
-    const totalDays = present + late + activity + absent + leaveDays;
-    const attended = Math.max(0, present + late + activity - lateDeduction);
-    const pct = totalDays > 0 ? Math.round((attended / totalDays) * 1000) / 10 : 0;
-    const passed = totalDays > 0 && pct >= 80;
-
-    return {
-      present,
-      late,
-      activity,
-      absent,
-      effectiveAbsences,
-      lateDeductionDays: lateDeduction,
-      leave: approvedLeaves.length,
-      sickCount,
-      personalCount,
-      otherCount,
-      totalDays,
-      pct,
-      passed,
-    };
-  })();
+  // คำนวณสรุปสถิติหากไม่มี preloadedSummary (ใช้สูตรกลางเดียวกันทุกหน้าจอ)
+  const summary: StudentSummaryStats =
+    preloadedSummary ??
+    computeAttendanceSummary({
+      attendance: attendance || [],
+      leaves: leaves || [],
+    });
 
   const handlePrint = () => {
     window.print();
@@ -206,7 +164,12 @@ export function StudentAttendanceReportModal({
           <h1 className="text-[20px] font-black tracking-tight text-[#16233a] sm:text-[22px]">
             แบบรายงานสรุปเวลาเรียนและประวัติการเข้าเรียนรายบุคคล
           </h1>
-          <p className="mt-1 text-[13px] text-[#5b6b82]">
+          {periodLabel ? (
+            <p className="mt-1 text-[13.5px] font-bold text-[#1a5da3] print:text-black">
+              ช่วงข้อมูล: {periodLabel}
+            </p>
+          ) : null}
+          <p className="mt-0.5 text-[13px] text-[#5b6b82]">
             ออกเอกสาร ณ วันที่ {todayThai}
           </p>
         </div>
@@ -284,10 +247,11 @@ export function StudentAttendanceReportModal({
             <div className="rounded-xl border border-sky-300 bg-sky-50/80 p-3 print:border-gray-400 print:bg-white">
               <p className="font-bold text-sky-800 print:text-black">ลาเรียน</p>
               <p className="my-0.5 text-[26px] font-black text-sky-600 print:text-black">
-                {summary.leave}
+                {summary.leaveDays ?? summary.leave}
               </p>
               <p className="text-[10px] text-sky-700 print:text-gray-600">
-                ป่วย {summary.sickCount} · กิจ {summary.personalCount}
+                วัน · ป่วย {summary.sickCount} · กิจ {summary.personalCount}
+                {summary.leaveRequestsCount ? ` (${summary.leaveRequestsCount} ใบ)` : ""}
               </p>
             </div>
           </div>

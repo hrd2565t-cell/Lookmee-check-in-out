@@ -28,6 +28,17 @@ import { teacherDecideFaceEnroll, teacherResetStudentPin, teacherSetStudentPin }
 import { isSupabaseConfigured, supabase } from "@/lib/supabase/client";
 import { cn } from "@/lib/cn";
 import { StudentAttendanceReportModal } from "@/components/student-attendance-report-modal";
+import { defaultThaiTerm, fetchTerms, type SchoolTerm } from "@/lib/terms";
+import {
+  computeAttendanceSummary,
+  currentMonthKey,
+  filterAttendanceByRange,
+  filterLeavesByRange,
+  formatThaiDateRange,
+  formatThaiMonth,
+  monthDateRange,
+  type PeriodMode,
+} from "@/lib/attendance-summary";
 
 const STATUS_PILL: Record<string, string> = {
   present: "bg-[#1e8e3e]",
@@ -114,6 +125,24 @@ export function StudentDetail({
   const [numberNotice, setNumberNotice] = useState("");
   const [printModalOpen, setPrintModalOpen] = useState(false);
   const [previewPhoto, setPreviewPhoto] = useState<{ url: string; title: string } | null>(null);
+  const [terms, setTerms] = useState<SchoolTerm[]>(() => [defaultThaiTerm()]);
+  const [periodMode, setPeriodMode] = useState<PeriodMode>("term");
+  const [selectedTermId, setSelectedTermId] = useState<string>(() => defaultThaiTerm().id);
+  const [selectedMonth, setSelectedMonth] = useState<string>(() => currentMonthKey());
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const ts = await fetchTerms();
+      if (cancelled || !ts || ts.length === 0) return;
+      setTerms(ts);
+      const cur = ts.find((t) => t.isCurrent) ?? ts[0];
+      if (cur) setSelectedTermId(cur.id);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -455,60 +484,49 @@ export function StudentDetail({
     setNumberNotice("✓ บันทึกเลขที่แล้ว (ระบบจะเรียงลำดับให้อัตโนมัติ)");
   };
 
+  const { periodFrom, periodTo, periodLabel } = useMemo(() => {
+    if (periodMode === "term") {
+      const t = terms.find((x) => x.id === selectedTermId) ?? terms[0] ?? defaultThaiTerm();
+      return {
+        periodFrom: t.startsOn,
+        periodTo: t.endsOn,
+        periodLabel: `${t.name} (${formatThaiDateRange(t.startsOn, t.endsOn)})`,
+      };
+    }
+    if (periodMode === "month") {
+      const range = monthDateRange(selectedMonth);
+      return {
+        periodFrom: range.from,
+        periodTo: range.to,
+        periodLabel: `เดือน${formatThaiMonth(selectedMonth)}`,
+      };
+    }
+    return {
+      periodFrom: null,
+      periodTo: null,
+      periodLabel: "ทั้งหมด (ทุกภาคเรียน)",
+    };
+  }, [periodMode, terms, selectedTermId, selectedMonth]);
+
+  const filteredAttendance = useMemo(
+    () => (attendance ? filterAttendanceByRange(attendance, periodFrom, periodTo) : null),
+    [attendance, periodFrom, periodTo],
+  );
+
+  const filteredLeaves = useMemo(
+    () => (leaves ? filterLeavesByRange(leaves, periodFrom, periodTo) : null),
+    [leaves, periodFrom, periodTo],
+  );
+
   const summary = useMemo(() => {
     if (!attendance || !leaves) return null;
-    const present = attendance.filter((a) => a.status === "present").length;
-    const late = attendance.filter((a) => a.status === "late").length;
-    const activity = attendance.filter((a) => a.status === "activity").length;
-    const absent = attendance.filter((a) => a.status === "absent").length;
-
-    const approvedLeaves = leaves.filter((l) => l.status === "approved");
-    const sickCount = approvedLeaves.filter((l) => l.type === "sick").length;
-    const personalCount = approvedLeaves.filter((l) => l.type === "personal").length;
-    const otherCount = approvedLeaves.filter((l) => l.type === "other").length;
-
-    let leaveDays = 0;
-    for (const l of approvedLeaves) {
-      if (l.dateFrom && l.dateTo) {
-        const cur = new Date(`${l.dateFrom}T00:00:00`);
-        const end = new Date(`${l.dateTo}T00:00:00`);
-        let cnt = 0;
-        let g = 0;
-        while (cur <= end && g++ < 60) {
-          const day = cur.getDay();
-          if (day !== 0 && day !== 6) cnt++;
-          cur.setDate(cur.getDate() + 1);
-        }
-        leaveDays += cnt || 1;
-      } else {
-        leaveDays += 1;
-      }
-    }
-
-    const lateDeduction = Math.floor(late / 3);
-    const effectiveAbsences = absent + lateDeduction;
-    const totalDays = present + late + activity + absent + leaveDays;
-    const attended = Math.max(0, present + late + activity - lateDeduction);
-    const pct = totalDays > 0 ? Math.round((attended / totalDays) * 1000) / 10 : 0;
-    const passed = totalDays > 0 && pct >= 80;
-
-    return {
-      present,
-      late,
-      activity,
-      absent,
-      effectiveAbsences,
-      lateDeductionDays: lateDeduction,
-      leave: approvedLeaves.length,
-      leaveDays,
-      sickCount,
-      personalCount,
-      otherCount,
-      totalDays,
-      pct,
-      passed,
-    };
-  }, [attendance, leaves]);
+    return computeAttendanceSummary({
+      attendance,
+      leaves,
+      from: periodFrom,
+      to: periodTo,
+    });
+  }, [attendance, leaves, periodFrom, periodTo]);
 
   const loading = attendance === null || leaves === null || retakes === null;
 
@@ -616,6 +634,62 @@ export function StudentDetail({
           )}
         </div>
 
+        {/* ตัวกรองช่วงเวลา: รายภาคเรียน / รายเดือน / ทั้งหมด */}
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#f8fafc] px-2.5 py-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="inline-flex rounded-md border border-[#d8e0ec] bg-white p-0.5 text-[12px]">
+              {(
+                [
+                  { id: "term", label: "รายภาคเรียน" },
+                  { id: "month", label: "รายเดือน" },
+                  { id: "all", label: "ทั้งหมด" },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setPeriodMode(m.id)}
+                  className={cn(
+                    "rounded px-2.5 py-1 font-bold transition-colors",
+                    periodMode === m.id
+                      ? "bg-[#16233a] text-white"
+                      : "text-[#5b6b82] hover:text-[#16233a]",
+                  )}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            {periodMode === "term" ? (
+              <select
+                aria-label="เลือกภาคเรียน"
+                value={selectedTermId}
+                onChange={(e) => setSelectedTermId(e.target.value)}
+                className="h-8 rounded-md border border-[#d8e0ec] bg-white px-2 text-[12.5px] font-semibold text-[#16233a] focus:border-[#2474c6] focus:outline-none"
+              >
+                {terms.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}{t.isCurrent ? " (ปัจจุบัน)" : ""}
+                  </option>
+                ))}
+              </select>
+            ) : periodMode === "month" ? (
+              <input
+                type="month"
+                aria-label="เลือกเดือน"
+                value={selectedMonth}
+                onChange={(e) => {
+                  if (e.target.value) setSelectedMonth(e.target.value);
+                }}
+                className="h-8 rounded-md border border-[#d8e0ec] bg-white px-2 text-[12.5px] font-semibold text-[#16233a] focus:border-[#2474c6] focus:outline-none"
+              />
+            ) : null}
+          </div>
+          <span className="text-[11.5px] font-medium text-[#5b6b82]">
+            {periodLabel}
+          </span>
+        </div>
+
         {/* 5 กล่องสถิติ ขาด ลา มา สาย กิจกรรม */}
         <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
           {/* ขาด */}
@@ -639,13 +713,14 @@ export function StudentDetail({
           <div className="flex flex-col items-center justify-center rounded-xl border border-sky-200 bg-sky-50/70 p-2.5 text-center transition hover:shadow-xs">
             <span className="text-[12px] font-bold text-sky-800">ลาเรียน</span>
             <span className="my-0.5 text-[24px] font-black text-sky-600">
-              {summary ? summary.leave : "-"}
+              {summary ? summary.leaveDays : "-"}
             </span>
             <span
               className="text-[10px] text-sky-700"
-              title={`ป่วย ${summary?.sickCount ?? 0} / กิจ ${summary?.personalCount ?? 0} / อื่นๆ ${summary?.otherCount ?? 0}`}
+              title={`ป่วย ${summary?.sickCount ?? 0} วัน / กิจ ${summary?.personalCount ?? 0} วัน / อื่นๆ ${summary?.otherCount ?? 0} วัน (${summary?.leaveRequestsCount ?? 0} ใบลา)`}
             >
-              ป่วย {summary?.sickCount ?? 0} · กิจ {summary?.personalCount ?? 0}
+              วัน · ป่วย {summary?.sickCount ?? 0} · กิจ {summary?.personalCount ?? 0}
+              {summary?.leaveRequestsCount ? ` (${summary.leaveRequestsCount} ใบ)` : ""}
             </span>
           </div>
 
@@ -881,7 +956,7 @@ export function StudentDetail({
 
       <div className="mb-1.5 mt-4 flex items-center justify-between">
         <h4 className="text-[14.5px] font-bold text-[#16233a]">
-          ประวัติการลา ({leaves?.length ?? 0})
+          ประวัติการลา ({filteredLeaves?.length ?? 0})
         </h4>
         {leaveNotice && !editingLeaveId ? (
           <span className="text-[12px] font-semibold text-[#1e8e3e]">{leaveNotice}</span>
@@ -889,9 +964,9 @@ export function StudentDetail({
       </div>
       {loading ? (
         <p className="py-2 text-center text-[13.5px] text-[#5b6b82]">กำลังโหลด...</p>
-      ) : leaves && leaves.length > 0 ? (
+      ) : filteredLeaves && filteredLeaves.length > 0 ? (
         <ul className="divide-y divide-[#eef2f7]">
-          {leaves.map((l) => (
+          {filteredLeaves.map((l) => (
             <li key={l.id} className="flex items-center gap-2 py-2">
               <div className="min-w-0 flex-1">
                 <p className="text-[13.5px] font-medium text-[#16233a]">
@@ -931,18 +1006,18 @@ export function StudentDetail({
         </ul>
       ) : (
         <p className="py-2 text-center text-[#5b6b82]">
-          ไม่มีประวัติการลา
+          ไม่มีประวัติการลาในช่วงเวลานี้
         </p>
       )}
 
       <h4 className="mb-1.5 mt-4 text-[14.5px] font-bold text-[#16233a]">
-        ประวัติเช็กชื่อ ({attendance?.length ?? 0})
+        ประวัติเช็กชื่อ ({filteredAttendance?.length ?? 0})
       </h4>
       {loading ? (
         <p className="py-2 text-center text-[13.5px] text-[#5b6b82]">กำลังโหลด...</p>
-      ) : attendance && attendance.length > 0 ? (
+      ) : filteredAttendance && filteredAttendance.length > 0 ? (
         <ul className="slim-scroll max-h-[220px] divide-y divide-[#eef2f7] overflow-y-auto">
-          {attendance.map((a) => (
+          {filteredAttendance.map((a) => (
             <li key={a.id} className="flex items-center gap-2 py-2">
               <div className="min-w-0 flex-1">
                 <p className="text-[13.5px] font-medium text-[#16233a]">
@@ -1267,9 +1342,10 @@ export function StudentDetail({
         open={printModalOpen}
         onClose={() => setPrintModalOpen(false)}
         student={{ code, name, group, number: studentNumber }}
+        periodLabel={periodLabel}
         preloadedSummary={summary}
-        preloadedAttendance={attendance}
-        preloadedLeaves={leaves}
+        preloadedAttendance={filteredAttendance}
+        preloadedLeaves={filteredLeaves}
       />
 
       {previewPhoto ? (
