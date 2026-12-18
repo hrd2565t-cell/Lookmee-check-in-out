@@ -109,7 +109,7 @@ export default function GradingPage() {
   const [subjectLoadError, setSubjectLoadError] = useState(false);
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
-  const PAGE_SIZE = 10;
+  const [pageSize, setPageSize] = useState<number>(10);
   const pagerBtn =
     "rounded-md px-2 py-1 text-[16px] font-bold text-[#5b6b82] hover:bg-[#eef3f9] disabled:opacity-30 disabled:hover:bg-transparent";
 
@@ -129,7 +129,10 @@ export default function GradingPage() {
   const [editAttachment, setEditAttachment] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [draggedId, setDraggedId] = useState<string | null>(null);
-  const cellRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const cellRefs = useRef<Map<string, HTMLInputElement>>(new Map());
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const pendingFocusRef = useRef<{ row: number | "last"; col: number } | null>(null);
+  const [focusedCell, setFocusedCell] = useState<{ code: string; assignmentId: string } | null>(null);
   const [importModal, setImportModal] = useState(false);
   const [previewData, setPreviewData] = useState<{
     rows: Array<{ code: string; name: string; scores: Array<{ assignmentId: string; score: number | null }> }>;
@@ -459,14 +462,27 @@ export default function GradingPage() {
     );
   }, [students, query]);
 
-  useEffect(() => {
-    cellRefs.current = new Array(filteredStudents.length * assignments.length).fill(null);
-  }, [filteredStudents, assignments]);
-
-  const totalPages = Math.max(1, Math.ceil(filteredStudents.length / PAGE_SIZE));
+  const effectivePageSize = pageSize === 0 ? Math.max(1, filteredStudents.length) : pageSize;
+  const totalPages = pageSize === 0 ? 1 : Math.max(1, Math.ceil(filteredStudents.length / pageSize));
   const safePage = Math.min(page, totalPages);
-  const pageRows = filteredStudents.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+  const pageRows =
+    pageSize === 0
+      ? filteredStudents
+      : filteredStudents.slice((safePage - 1) * pageSize, safePage * pageSize);
   const dirtyCount = drafts.size;
+
+  const focusedStudent = useMemo(
+    () => (focusedCell ? filteredStudents.find((s) => s.code === focusedCell.code) ?? null : null),
+    [focusedCell, filteredStudents],
+  );
+  const focusedAssignment = useMemo(
+    () => (focusedCell ? assignments.find((a) => a.id === focusedCell.assignmentId) ?? null : null),
+    [focusedCell, assignments],
+  );
+
+  useEffect(() => {
+    setFocusedCell(null);
+  }, [activeGroup, activeSubject, query, pageSize]);
 
   const confirmDiscardDrafts = () => {
     if (dirtyCount === 0) return true;
@@ -895,19 +911,71 @@ export default function GradingPage() {
     }
   };
 
-  const handleCellKeyDown = (e: React.KeyboardEvent, index: number) => {
-    if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
-    e.preventDefault();
+  const setCellRef = (row: number, col: number, el: HTMLInputElement | null) => {
+    const k = `${row}:${col}`;
+    if (el) cellRefs.current.set(k, el);
+    else cellRefs.current.delete(k);
+  };
+
+  const focusCell = (row: number, col: number) => {
+    const el = cellRefs.current.get(`${row}:${col}`);
+    if (!el) return;
+    el.focus();
+    el.select();
+    el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const container = tableScrollRef.current;
+    if (container) {
+      const stickyGuard = 345;
+      const elRect = el.getBoundingClientRect();
+      const contRect = container.getBoundingClientRect();
+      const leftOverlap = contRect.left + stickyGuard - elRect.left;
+      if (leftOverlap > 0) {
+        container.scrollLeft = Math.max(0, container.scrollLeft - leftOverlap - 16);
+      } else if (elRect.right > contRect.right - 16) {
+        container.scrollLeft += elRect.right - contRect.right + 24;
+      }
+    }
+  };
+
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    pendingFocusRef.current = null;
+    const maxRow = Math.max(0, pageRows.length - 1);
+    const maxCol = Math.max(0, assignments.length - 1);
+    const targetRow = pending.row === "last" ? maxRow : Math.min(pending.row, maxRow);
+    const targetCol = Math.min(pending.col, maxCol);
+    requestAnimationFrame(() => focusCell(targetRow, targetCol));
+  }, [safePage, pageRows.length, assignments.length]);
+
+  const handleCellKeyDown = (e: React.KeyboardEvent<HTMLInputElement>, row: number, col: number) => {
     const cols = assignments.length;
-    const rows = filteredStudents.length;
-    const row = Math.floor(index / cols);
-    const col = index % cols;
-    let next = index;
-    if (e.key === "ArrowRight" && col < cols - 1) next = index + 1;
-    else if (e.key === "ArrowLeft" && col > 0) next = index - 1;
-    else if (e.key === "ArrowDown" && row < rows - 1) next = index + cols;
-    else if (e.key === "ArrowUp" && row > 0) next = index - cols;
-    cellRefs.current[next]?.focus();
+    const rows = pageRows.length;
+    if (cols === 0 || rows === 0) return;
+
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      if (col < cols - 1) focusCell(row, col + 1);
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      if (col > 0) focusCell(row, col - 1);
+    } else if (e.key === "ArrowDown" || (e.key === "Enter" && !e.shiftKey)) {
+      e.preventDefault();
+      if (row < rows - 1) {
+        focusCell(row + 1, col);
+      } else if (safePage < totalPages) {
+        pendingFocusRef.current = { row: 0, col };
+        setPage(safePage + 1);
+      }
+    } else if (e.key === "ArrowUp" || (e.key === "Enter" && e.shiftKey)) {
+      e.preventDefault();
+      if (row > 0) {
+        focusCell(row - 1, col);
+      } else if (safePage > 1) {
+        pendingFocusRef.current = { row: "last", col };
+        setPage(safePage - 1);
+      }
+    }
   };
 
   const publishFirstFive = async () => {
@@ -1379,7 +1447,7 @@ export default function GradingPage() {
                 </UIButton>
               </div>
             )}
-            <div className="slim-scroll -mx-4 overflow-x-auto px-4 sm:-mx-5 sm:px-5">
+            <div ref={tableScrollRef} className="slim-scroll -mx-4 overflow-x-auto px-4 sm:-mx-5 sm:px-5">
               <table className="w-full min-w-[860px] border-separate border-spacing-0 text-left">
               <thead>
                 <tr className="text-[12.5px] font-bold text-[#16233a]">
@@ -1434,7 +1502,10 @@ export default function GradingPage() {
                       <th
                         key={a.id}
                         className={cn(
-                          "w-[110px] max-w-[110px] border-b border-[#eef2f7] px-1.5 py-2 text-center",
+                          "w-[110px] max-w-[110px] border-b border-[#eef2f7] px-1.5 py-2 text-center transition-colors",
+                          focusedCell?.assignmentId === a.id
+                            ? "border-b-[#2474c6] bg-[#e8f2fc] text-[#1a5da3]"
+                            : "",
                           draggedId === a.id ? "opacity-50 ring-2 ring-[#2474c6]" : "",
                         )}
                         title={`${a.title} · ส่ง ${a.due}`}
@@ -1532,18 +1603,44 @@ export default function GradingPage() {
               <tbody>
                 {pageRows.map((s, ri) => {
                   const saved = rowSaved(s.code);
+                  const isRowFocused = focusedCell?.code === s.code;
                   return (
-                    <tr key={s.code} className="group align-middle hover:bg-[#fafbfd]">
+                    <tr
+                      key={s.code}
+                      className={cn(
+                        "group align-middle transition-colors",
+                        isRowFocused ? "bg-[#f2f7fe]" : "hover:bg-[#fafbfd]",
+                      )}
+                    >
                       {/* ตรึงคอลัมน์ ลำดับ */}
-                      <td className="sticky left-0 z-10 w-12 min-w-12 max-w-12 border-b border-[#eef2f7] bg-white group-hover:bg-[#fafbfd] py-2 pl-3 pr-2 text-[13.5px] text-[#5b6b82]">
-                        {(safePage - 1) * PAGE_SIZE + ri + 1}
+                      <td
+                        className={cn(
+                          "sticky left-0 z-10 w-12 min-w-12 max-w-12 border-b border-[#eef2f7] py-2 pl-3 pr-2 text-[13.5px] transition-colors",
+                          isRowFocused
+                            ? "bg-[#e8f2fc] font-bold text-[#1a5da3] shadow-[inset_3px_0_0_#2474c6]"
+                            : "bg-white text-[#5b6b82] group-hover:bg-[#fafbfd]",
+                        )}
+                      >
+                        {(safePage - 1) * effectivePageSize + ri + 1}
                       </td>
                       {/* ตรึงคอลัมน์ รหัสประจำตัว */}
-                      <td className="sticky left-12 z-10 w-[105px] min-w-[105px] max-w-[105px] whitespace-nowrap border-b border-[#eef2f7] bg-white group-hover:bg-[#fafbfd] py-2 pr-3 text-[13.5px] text-[#16233a]">
+                      <td
+                        className={cn(
+                          "sticky left-12 z-10 w-[105px] min-w-[105px] max-w-[105px] whitespace-nowrap border-b border-[#eef2f7] py-2 pr-3 text-[13.5px] transition-colors",
+                          isRowFocused
+                            ? "bg-[#e8f2fc] font-semibold text-[#1a5da3]"
+                            : "bg-white text-[#16233a] group-hover:bg-[#fafbfd]",
+                        )}
+                      >
                         {s.code}
                       </td>
                       {/* ตรึงคอลัมน์ ชื่อ-นามสกุล พร้อมเส้นขอบขวาและเงาแยกส่วน */}
-                      <td className="sticky left-[153px] z-10 min-w-[180px] max-w-[220px] whitespace-nowrap border-b border-r-2 border-[#eef2f7] border-r-[#d8e0ec] bg-white group-hover:bg-[#fafbfd] py-2 pr-3 text-[13.5px] font-medium text-[#16233a] shadow-[4px_0_8px_-2px_rgba(0,0,0,0.06)]">
+                      <td
+                        className={cn(
+                          "sticky left-[153px] z-10 min-w-[180px] max-w-[220px] whitespace-nowrap border-b border-r-2 border-[#eef2f7] border-r-[#d8e0ec] py-2 pr-3 text-[13.5px] font-medium text-[#16233a] shadow-[4px_0_8px_-2px_rgba(0,0,0,0.06)] transition-colors",
+                          isRowFocused ? "bg-[#e8f2fc]" : "bg-white group-hover:bg-[#fafbfd]",
+                        )}
+                      >
                         <div className="flex flex-col text-left">
                           <button
                             type="button"
@@ -1560,17 +1657,37 @@ export default function GradingPage() {
                         </div>
                       </td>
                       {assignments.map((a, ai) => {
-                        const cellIndex = ri * assignments.length + ai;
+                        const isColFocused = focusedCell?.assignmentId === a.id;
+                        const isCellFocused = isRowFocused && isColFocused;
                         return (
-                          <td key={a.id} className="border-b border-[#eef2f7] px-1.5 py-1.5 text-center">
+                          <td
+                            key={a.id}
+                            className={cn(
+                              "border-b border-[#eef2f7] px-1.5 py-1.5 text-center transition-colors",
+                              isCellFocused
+                                ? "bg-[#dfeeff]/80"
+                                : isColFocused
+                                  ? "bg-[#f5f9ff]"
+                                  : "",
+                            )}
+                          >
                             <ScoreCell
-                              ref={el => { cellRefs.current[cellIndex] = el; }}
+                              ref={(el) => setCellRef(ri, ai, el)}
                               value={cellValue(a.id, s.code)}
                               max={a.max}
                               dirty={drafts.has(cellKey(a.id, s.code))}
                               onChange={(v) => setDraft(a.id, s.code, v)}
                               label={`${s.name} ${a.title} เต็ม ${a.max}`}
-                              onKeyDown={(e) => handleCellKeyDown(e, cellIndex)}
+                              onFocus={(e) => {
+                                setFocusedCell({ code: s.code, assignmentId: a.id });
+                                e.currentTarget.select();
+                              }}
+                              onBlur={() =>
+                                setFocusedCell((prev) =>
+                                  prev && prev.code === s.code && prev.assignmentId === a.id ? null : prev,
+                                )
+                              }
+                              onKeyDown={(e) => handleCellKeyDown(e, ri, ai)}
                             />
                           </td>
                         );
@@ -1615,10 +1732,41 @@ export default function GradingPage() {
           </>
         )}
         {/* pagination */}
-        <div className="mt-2 flex items-center gap-1 border-t border-[#eef2f7] pt-2.5 text-[13.5px] text-[#5b6b82]">
+        <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-[#eef2f7] pt-2.5 text-[13.5px] text-[#5b6b82]">
           <span className="font-medium text-[#16233a]">
             หน้าที่ {safePage} จาก {totalPages}
           </span>
+          <div className="flex items-center gap-1 rounded-lg border border-[#d8e0ec] bg-[#f8fafc] p-0.5 text-[12px]">
+            <span className="px-1.5 text-[#5b6b82]">แสดง:</span>
+            {([
+              { val: 10, label: "10" },
+              { val: 20, label: "20" },
+              { val: 0, label: "ทั้งห้อง" },
+            ] as const).map((opt) => (
+              <button
+                key={opt.val}
+                type="button"
+                onClick={() => {
+                  setPageSize(opt.val);
+                  setPage(1);
+                }}
+                className={cn(
+                  "rounded-md px-2 py-0.5 font-semibold transition-colors",
+                  pageSize === opt.val
+                    ? "bg-[#16233a] text-white"
+                    : "text-[#5b6b82] hover:text-[#16233a]",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          {focusedStudent && focusedAssignment ? (
+            <span className="hidden items-center gap-1 rounded-full bg-[#e8f2fc] px-2.5 py-0.5 text-[12px] font-semibold text-[#1a5da3] md:inline-flex">
+              กำลังกรอก: {focusedStudent.number ? `เลขที่ ${focusedStudent.number} ` : ""}
+              {focusedStudent.name} · {focusedAssignment.title} (เต็ม {focusedAssignment.max})
+            </span>
+          ) : null}
           <span className="ml-auto flex gap-1">
             <button type="button" aria-label="ก่อนหน้า" disabled={safePage <= 1} onClick={() => setPage((p) => p - 1)} className={pagerBtn}>‹</button>
             <button type="button" aria-label="ถัดไป" disabled={safePage >= totalPages} onClick={() => setPage((p) => p + 1)} className={pagerBtn}>›</button>

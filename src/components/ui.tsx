@@ -179,8 +179,10 @@ export const ScoreCell = forwardRef<HTMLInputElement, {
   disabled?: boolean;
   onChange: (v: string) => void;
   label: string;
-  onKeyDown?: (e: React.KeyboardEvent) => void;
-}>(({ value, max, dirty, disabled, onChange, label, onKeyDown }, ref) => {
+  onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+  onFocus?: (e: React.FocusEvent<HTMLInputElement>) => void;
+  onBlur?: (e: React.FocusEvent<HTMLInputElement>) => void;
+}>(({ value, max, dirty, disabled, onChange, label, onKeyDown, onFocus, onBlur }, ref) => {
   return (
     <input
       ref={ref}
@@ -190,12 +192,14 @@ export const ScoreCell = forwardRef<HTMLInputElement, {
       inputMode="decimal"
       onChange={(e) => onChange(e.target.value.replace(/[^0-9.]/g, ""))}
       onKeyDown={onKeyDown}
+      onFocus={onFocus}
+      onBlur={onBlur}
       placeholder="-"
       title={`เต็ม ${max}`}
       className={
         dirty
-          ? "h-9 w-14 rounded-md border border-[#e0a800] bg-[#fff8e1] text-center text-[14px] font-semibold text-[#16233a] focus:border-[#e0a800] focus:outline-none"
-          : "h-9 w-14 rounded-md border border-[#e4eaf3] bg-white text-center text-[14px] text-[#16233a] focus:border-[#2474c6] focus:outline-none"
+          ? "h-9 w-14 rounded-md border border-[#e0a800] bg-[#fff8e1] text-center text-[14px] font-semibold text-[#16233a] transition-shadow focus:border-[#d97706] focus:ring-2 focus:ring-[#e0a800]/50 focus:outline-none"
+          : "h-9 w-14 rounded-md border border-[#e4eaf3] bg-white text-center text-[14px] text-[#16233a] transition-shadow focus:border-[#2474c6] focus:bg-[#f0f7ff] focus:ring-2 focus:ring-[#2474c6]/40 focus:outline-none"
       }
     />
   );
