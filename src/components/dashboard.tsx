@@ -25,6 +25,7 @@ import {
   type SessionInfo,
 } from "@/lib/attendance";
 import {
+  defaultThaiTerm,
   fetchLimits,
   fetchTerms,
   levelOf,
@@ -170,13 +171,14 @@ function Watchlist({ group }: { group: string }) {
     Array<AbsentCount & { max: number; warn: boolean; over: boolean; termName: string }>
   >([]);
   const [termName, setTermName] = useState("");
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       const terms = await fetchTerms();
-      const term = terms?.find((t) => t.isCurrent) ?? null;
-      if (!term || cancelled) return;
+      const term = terms?.find((t) => t.isCurrent) ?? defaultThaiTerm();
+      if (cancelled) return;
       const [lims, absents] = await Promise.all([
         fetchLimits(),
         fetchAbsentCounts(term.startsOn, term.endsOn),
@@ -199,8 +201,9 @@ function Watchlist({ group }: { group: string }) {
           });
         }
       }
+      list.sort((a, b) => Number(b.over) - Number(a.over) || b.count - a.count);
       if (!cancelled) {
-        setRows(list.slice(0, 8));
+        setRows(list);
         setTermName(term.name);
       }
     })();
@@ -209,14 +212,49 @@ function Watchlist({ group }: { group: string }) {
     };
   }, [group]);
 
+  const copyWatchlistToLine = async () => {
+    if (rows.length === 0) return;
+    const headerScope = group || "ทุกห้องเรียน";
+    const lines = [
+      `⚠️ แจ้งเตือนนักเรียนเฝ้าระวังขาดเรียน/ใกล้หมดสิทธิ์สอบ (${headerScope} · ${termName})`,
+      `ทั้งหมด ${rows.length} คน:`,
+      ...rows.map((r, idx) => {
+        const tag = r.over ? "เกินเกณฑ์" : "ใกล้ครบ";
+        const lateNote = r.late >= 3 ? ` (ขาดจริง ${r.actualAbsent}, สาย ${r.late})` : "";
+        return `${idx + 1}. [${r.group}] ${r.name} (รหัส ${r.code}) — ${tag} ขาด ${r.count}/${r.max} ครั้ง${lateNote}`;
+      }),
+      "",
+      "📌 กรุณาติดตามนักเรียนเพื่อป้องกันปัญหาหมดสิทธิ์สอบครับ",
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    } catch {
+      /* ignore clipboard denial */
+    }
+  };
+
   if (rows.length === 0) return null;
   return (
     <Card className="mt-3 border-[#f0c98a] bg-[#fffdf5] p-4 sm:p-5">
-      <CardTitle className="mb-1">
-        เฝ้าระวังขาดเรียน
-        <span className="ml-2 text-[12.5px] font-medium text-[#5b6b82]">{termName}</span>
-      </CardTitle>
-      <ul className="divide-y divide-[#f3e8d3]">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <CardTitle className="flex flex-wrap items-center gap-2">
+          <span>เฝ้าระวังขาดเรียน</span>
+          <span className="rounded-full bg-[#fef3c7] px-2 py-0.5 text-[12px] font-bold text-[#92400e]">
+            {rows.length} คน
+          </span>
+          <span className="text-[12.5px] font-medium text-[#5b6b82]">{termName}</span>
+        </CardTitle>
+        <button
+          type="button"
+          onClick={() => void copyWatchlistToLine()}
+          className="rounded-md bg-[#10b981] px-3 py-1 text-[12.5px] font-bold text-white shadow-2xs transition-colors hover:bg-[#059669]"
+        >
+          {copied ? "✓ คัดลอกแล้ว" : "📋 คัดลอกรายชื่อส่ง LINE"}
+        </button>
+      </div>
+      <ul className="slim-scroll max-h-[340px] divide-y divide-[#f3e8d3] overflow-y-auto pr-1">
         {rows.map((r) => (
           <li key={r.code} className="flex items-center gap-2 py-2">
             <div className="min-w-0 flex-1">

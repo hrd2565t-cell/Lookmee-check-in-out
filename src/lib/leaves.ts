@@ -131,6 +131,39 @@ export async function fetchApprovedLeavesForDate(
   }
 }
 
+/** ตรวจสอบใบลาที่มีอยู่แล้วในช่วงวันที่ซ้อนทับกัน (ไม่รวมใบลาที่ถูกปฏิเสธ) */
+export async function findOverlappingLeaves(
+  studentCode: string,
+  dateFrom: string,
+  dateTo: string,
+): Promise<LeaveItem[]> {
+  if (!isSupabaseConfigured || !studentCode || !dateFrom || !dateTo) return [];
+  try {
+    const { data: st, error: e1 } = await supabase
+      .from("students")
+      .select("id")
+      .eq("student_code", studentCode)
+      .single();
+    const studentId = (st as { id: string } | null)?.id;
+    if (e1 || !studentId) return [];
+
+    const { data, error: e2 } = await supabase
+      .from("leave_requests")
+      .select("id,date_from,date_to,type,reason,status,students!inner(student_code,prefix,first_name,last_name,class_groups(name))")
+      .eq("student_id", studentId)
+      .neq("status", "rejected")
+      .lte("date_from", dateTo)
+      .gte("date_to", dateFrom)
+      .order("date_from", { ascending: false });
+    if (e2 || !data) return [];
+    return (data as unknown as DbLeaveRow[])
+      .map(toItem)
+      .filter((x): x is LeaveItem => x !== null);
+  } catch {
+    return [];
+  }
+}
+
 /** ยื่นใบลา — คืน id ที่สร้าง, null ถ้าล้มเหลว */
 export async function createLeave(input: {
   studentCode: string;

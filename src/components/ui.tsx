@@ -176,17 +176,19 @@ export const ScoreCell = forwardRef<HTMLInputElement, {
   value: string;
   max: number;
   dirty?: boolean;
+  invalid?: boolean;
   disabled?: boolean;
   onChange: (v: string) => void;
   label: string;
   onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void;
   onFocus?: (e: React.FocusEvent<HTMLInputElement>) => void;
   onBlur?: (e: React.FocusEvent<HTMLInputElement>) => void;
-}>(({ value, max, dirty, disabled, onChange, label, onKeyDown, onFocus, onBlur }, ref) => {
+}>(({ value, max, dirty, invalid, disabled, onChange, label, onKeyDown, onFocus, onBlur }, ref) => {
   return (
     <input
       ref={ref}
       aria-label={label}
+      aria-invalid={invalid || undefined}
       value={value}
       disabled={disabled}
       inputMode="decimal"
@@ -195,11 +197,13 @@ export const ScoreCell = forwardRef<HTMLInputElement, {
       onFocus={onFocus}
       onBlur={onBlur}
       placeholder="-"
-      title={`เต็ม ${max}`}
+      title={invalid ? `คะแนนต้องอยู่ระหว่าง 0–${max}` : `เต็ม ${max}`}
       className={
-        dirty
-          ? "h-9 w-14 rounded-md border border-[#e0a800] bg-[#fff8e1] text-center text-[14px] font-semibold text-[#16233a] transition-shadow focus:border-[#d97706] focus:ring-2 focus:ring-[#e0a800]/50 focus:outline-none"
-          : "h-9 w-14 rounded-md border border-[#e4eaf3] bg-white text-center text-[14px] text-[#16233a] transition-shadow focus:border-[#2474c6] focus:bg-[#f0f7ff] focus:ring-2 focus:ring-[#2474c6]/40 focus:outline-none"
+        invalid
+          ? "h-9 w-14 rounded-md border-2 border-[#c62828] bg-[#fdecec] text-center text-[14px] font-bold text-[#b91c1c] transition-shadow focus:border-[#c62828] focus:ring-2 focus:ring-[#c62828]/40 focus:outline-none"
+          : dirty
+            ? "h-9 w-14 rounded-md border border-[#e0a800] bg-[#fff8e1] text-center text-[14px] font-semibold text-[#16233a] transition-shadow focus:border-[#d97706] focus:ring-2 focus:ring-[#e0a800]/50 focus:outline-none"
+            : "h-9 w-14 rounded-md border border-[#e4eaf3] bg-white text-center text-[14px] text-[#16233a] transition-shadow focus:border-[#2474c6] focus:bg-[#f0f7ff] focus:ring-2 focus:ring-[#2474c6]/40 focus:outline-none"
       }
     />
   );

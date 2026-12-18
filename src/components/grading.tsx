@@ -51,6 +51,50 @@ import { cn } from "@/lib/cn";
 const inputCls =
   "h-10 w-full rounded-lg border border-[#d8e0ec] bg-white px-3 text-[14px] text-[#16233a] placeholder:text-[#8a97ab] focus:border-[#2474c6] focus:outline-none";
 
+function isScoreInvalid(value: string, max: number): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  const n = Number(trimmed);
+  return !Number.isFinite(n) || n < 0 || n > max;
+}
+
+type StoredDraft = { savedAt: number; entries: Array<[string, string]> };
+
+function saveDraftBackup(key: string, map: Map<string, string>) {
+  if (!key || typeof window === "undefined") return;
+  try {
+    if (map.size === 0) window.localStorage.removeItem(key);
+    else {
+      const payload: StoredDraft = { savedAt: Date.now(), entries: [...map.entries()] };
+      window.localStorage.setItem(key, JSON.stringify(payload));
+    }
+  } catch {
+    /* ignore storage quota/privacy errors */
+  }
+}
+
+function clearDraftBackup(key: string) {
+  if (!key || typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    /* ignore */
+  }
+}
+
+function readDraftBackup(key: string): StoredDraft | null {
+  if (!key || typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredDraft;
+    if (!parsed || !Array.isArray(parsed.entries)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 /** เรียงวิชาที่เปิดสอนอยู่จริงขึ้นก่อนวิชาประวัติเก่า/เก็บคลัง */
 function sortSubjectsForPicker(list: ClassSubject[]): ClassSubject[] {
   const rank = (s: ClassSubject) => (s.isActive && s.isAssigned ? 0 : s.isActive ? 1 : 2);
@@ -120,6 +164,7 @@ export default function GradingPage() {
   );
   const [savedScores, setSavedScores] = useState<Map<string, number | null>>(new Map());
   const [drafts, setDrafts] = useState<Map<string, string>>(new Map());
+  const [recoverableDraft, setRecoverableDraft] = useState<StoredDraft | null>(null);
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
   const [colModal, setColModal] = useState(false);
@@ -211,6 +256,10 @@ export default function GradingPage() {
     ? terms.find((t) => t.id === activeSubjectItem.termId) ?? null
     : null;
   const sheetTerm = termId === "all" ? subjectTerm : activeTerm;
+  const draftStorageKey =
+    activeGroup && activeSubject
+      ? `lookmee-grading-draft:${activeGroup}|${activeSubject}|${sheetTerm?.id ?? termId}`
+      : "";
   const primaryActiveSubject = useMemo(
     () => subjects.find((s) => s.isActive && s.isAssigned) ?? null,
     [subjects],
@@ -328,6 +377,26 @@ export default function GradingPage() {
         setSavedScores(sheet.scores);
         setDrafts(new Map());
         setPage(1);
+
+        const validAssignmentIds = new Set(sheet.assignments.map((a) => a.id));
+        const backup = readDraftBackup(draftStorageKey);
+        if (backup) {
+          const validEntries = backup.entries.filter(([k, v]) => {
+            const [aId] = k.split("|");
+            if (!aId || !validAssignmentIds.has(aId)) return false;
+            const saved = sheet.scores.get(k);
+            const savedStr = saved === null || saved === undefined ? "" : String(saved);
+            return v !== savedStr;
+          });
+          if (validEntries.length > 0) {
+            setRecoverableDraft({ savedAt: backup.savedAt, entries: validEntries });
+          } else {
+            clearDraftBackup(draftStorageKey);
+            setRecoverableDraft(null);
+          }
+        } else {
+          setRecoverableDraft(null);
+        }
       }
     })();
     return () => {
@@ -484,11 +553,37 @@ export default function GradingPage() {
     setFocusedCell(null);
   }, [activeGroup, activeSubject, query, pageSize]);
 
+  const invalidCells = useMemo(() => {
+    const out: Array<{ assignmentId: string; title: string; max: number; code: string; studentName: string; value: string }> = [];
+    for (const [k, v] of drafts) {
+      const [aId, code] = k.split("|") as [string, string];
+      const a = assignments.find((x) => x.id === aId);
+      if (!a) continue;
+      if (isScoreInvalid(v, a.max)) {
+        const st = rosterStudents.find((s) => s.code === code);
+        out.push({
+          assignmentId: a.id,
+          title: a.title,
+          max: a.max,
+          code,
+          studentName: st?.name ?? code,
+          value: v,
+        });
+      }
+    }
+    return out;
+  }, [drafts, assignments, rosterStudents]);
+
   const confirmDiscardDrafts = () => {
     if (dirtyCount === 0) return true;
-    return window.confirm(
+    const ok = window.confirm(
       `คุณมีคะแนนที่แก้ไขค้างไว้ ${dirtyCount} ช่อง แต่ยังไม่ได้กด "บันทึกทั้งหมด (Save All)"\n\nหากเปลี่ยนตอนนี้ คะแนนที่ยังไม่ได้บันทึกจะหายไป ต้องการดำเนินการต่อหรือไม่?`,
     );
+    if (ok) {
+      clearDraftBackup(draftStorageKey);
+      setRecoverableDraft(null);
+    }
+    return ok;
   };
 
   useEffect(() => {
@@ -504,12 +599,14 @@ export default function GradingPage() {
   }, [dirtyCount]);
 
   const setDraft = (aId: string, code: string, v: string) => {
+    setRecoverableDraft(null);
     setDrafts((prev) => {
       const next = new Map(prev);
       const saved = savedScores.get(cellKey(aId, code));
       const savedStr = saved === null || saved === undefined ? "" : String(saved);
       if (v === savedStr) next.delete(cellKey(aId, code));
       else next.set(cellKey(aId, code), v);
+      saveDraftBackup(draftStorageKey, next);
       return next;
     });
   };
@@ -543,6 +640,10 @@ export default function GradingPage() {
     if (failed > 0 && ok === 0) {
       setNotice("บันทึกไม่สำเร็จ — ตรวจการเชื่อมต่อ");
       return;
+    }
+    if (failed === 0) {
+      clearDraftBackup(draftStorageKey);
+      setRecoverableDraft(null);
     }
     setNotice(`บันทึกแล้ว ${ok} ช่อง${failed ? ` (พลาด ${failed})` : ""}`);
     await reloadSheet();
@@ -882,6 +983,8 @@ export default function GradingPage() {
       nextDrafts.set(cellKey(item.assignmentId, item.studentCode), String(item.score));
     }
     setDrafts(nextDrafts);
+    saveDraftBackup(draftStorageKey, nextDrafts);
+    setRecoverableDraft(null);
     setNotice(summaryMessage);
   };
 
@@ -1252,7 +1355,7 @@ export default function GradingPage() {
             <UIButton variant="blue" onClick={() => setImportModal(true)} className="h-10 flex-1 px-3 text-[13.5px]">
               นำเข้าไฟล์ (Excel)
             </UIButton>
-            <UIButton variant="green" onClick={() => void saveAll()} disabled={saving || dirtyCount === 0} className="h-10 flex-1 px-3 text-[13.5px] disabled:opacity-40">
+            <UIButton variant="green" onClick={() => void saveAll()} disabled={saving || dirtyCount === 0 || invalidCells.length > 0} className="h-10 flex-1 px-3 text-[13.5px] disabled:opacity-40">
               {saving ? "..." : `บันทึกทั้งหมด${dirtyCount ? ` (${dirtyCount})` : ""} (Save All)`}
             </UIButton>
           </div>
@@ -1308,15 +1411,56 @@ export default function GradingPage() {
             </button>
           </div>
         ) : null}
+        {recoverableDraft && dirtyCount === 0 ? (
+          <div role="status" className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#93c5fd] bg-[#eff6ff] px-3 py-2 text-[13px] text-[#1e3a8a]">
+            <span>
+              💾 พบคะแนนที่กรอกค้างไว้จากครั้งก่อน <b>{recoverableDraft.entries.length} ช่อง</b> (สำรองเมื่อ{" "}
+              {new Date(recoverableDraft.savedAt).toLocaleTimeString("th-TH", {
+                hour: "2-digit",
+                minute: "2-digit",
+                hour12: false,
+              })}{" "}
+              น.) — ต้องการกู้คืนหรือไม่?
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setDrafts(new Map(recoverableDraft.entries));
+                  setRecoverableDraft(null);
+                  setNotice(`กู้คืนคะแนนค้าง ${recoverableDraft.entries.length} ช่องแล้ว — ตรวจสอบความถูกต้องแล้วกดบันทึก`);
+                }}
+                className="rounded-md bg-[#1e8e3e] px-3 py-1 text-[12.5px] font-bold text-white hover:bg-[#166c2e]"
+              >
+                กู้คืนคะแนน ({recoverableDraft.entries.length} ช่อง)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearDraftBackup(draftStorageKey);
+                  setRecoverableDraft(null);
+                }}
+                className="rounded-md border border-[#cbd5e1] bg-white px-2.5 py-1 text-[12.5px] font-semibold text-[#475569] hover:bg-[#f1f5f9]"
+              >
+                ล้างข้อมูลค้าง
+              </button>
+            </div>
+          </div>
+        ) : null}
+        {invalidCells.length > 0 ? (
+          <div role="alert" className="mt-2.5 rounded-lg border border-[#f5c2c2] bg-[#fdecec] px-3 py-2 text-[13px] font-semibold text-[#b91c1c]">
+            ⛔ พบคะแนนเกินเกณฑ์/ไม่ถูกต้อง {invalidCells.length} ช่อง (เช่น {invalidCells[0]?.studentName} · {invalidCells[0]?.title} กรอก &quot;{invalidCells[0]?.value}&quot; จากเต็ม {invalidCells[0]?.max}) — กรุณาแก้ช่องขอบแดงให้ถูกต้อง (0–เต็ม) ก่อนบันทึก
+          </div>
+        ) : null}
         {dirtyCount > 0 ? (
           <div role="status" className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#fcd34d] bg-[#fef9c3] px-3 py-2 text-[13px] font-semibold text-[#854d0e]">
             <span>
-              ⚠️ มีคะแนนที่ยังไม่ได้บันทึก {dirtyCount} ช่อง — กรุณากดบันทึกก่อนเปลี่ยนห้องหรือปิดหน้านี้
+              ⚠️ มีคะแนนที่ยังไม่ได้บันทึก {dirtyCount} ช่อง (สำรองลงเครื่องชั่วคราวอัตโนมัติ) — กรุณากดบันทึกก่อนเปลี่ยนห้องหรือปิดหน้านี้
             </span>
             <UIButton
               variant="green"
               onClick={() => void saveAll()}
-              disabled={saving}
+              disabled={saving || invalidCells.length > 0}
               className="h-8 px-3 text-[12.5px] disabled:opacity-40"
             >
               {saving ? "กำลังบันทึก..." : `บันทึกคะแนนทันที (${dirtyCount})`}
@@ -1368,7 +1512,7 @@ export default function GradingPage() {
           <UIButton variant="blue" onClick={() => void publishFirstFive()} disabled={!canEditActiveSubject || termId === "all"} className="h-9 bg-[#00897b] px-3 text-[13px] hover:brightness-110 focus-visible:ring-[#00897b]/40 disabled:opacity-40">
             เผยแพร่ 5 งานแรก
           </UIButton>
-          <UIButton variant="blue" onClick={() => void saveAll()} disabled={saving || dirtyCount === 0} className="h-9 px-3 text-[13px] disabled:opacity-40">
+          <UIButton variant="blue" onClick={() => void saveAll()} disabled={saving || dirtyCount === 0 || invalidCells.length > 0} className="h-9 px-3 text-[13px] disabled:opacity-40">
             บันทึกคะแนน
           </UIButton>
           <UIButton variant="blue" onClick={exportCsv} className="h-9 bg-[#5b6b82] px-3 text-[13px] hover:bg-[#465364] focus-visible:ring-[#5b6b82]/40">
@@ -1676,6 +1820,7 @@ export default function GradingPage() {
                               value={cellValue(a.id, s.code)}
                               max={a.max}
                               dirty={drafts.has(cellKey(a.id, s.code))}
+                              invalid={isScoreInvalid(cellValue(a.id, s.code), a.max)}
                               onChange={(v) => setDraft(a.id, s.code, v)}
                               label={`${s.name} ${a.title} เต็ม ${a.max}`}
                               onFocus={(e) => {

@@ -104,11 +104,29 @@ export function StudentSummaryShell({
       setFormMsg("กรุณาเลือกวันที่");
       return;
     }
+    if (fFrom > fTo) {
+      setFormMsg("วันที่ไม่ถูกต้อง (วันสิ้นสุดต้องไม่ก่อนวันเริ่ม)");
+      return;
+    }
     if (fType === "other" && !fReason.trim()) {
       setFormMsg("ลาอื่นๆ กรุณาระบุเหตุผล");
       return;
     }
     setFormBusy(true);
+    setFormMsg("");
+    const existing = await fetchMyHistory(identity.code);
+    const dup = (existing?.leaves ?? []).find(
+      (l) => l.status !== "rejected" && l.date_from <= fTo && l.date_to >= fFrom,
+    );
+    if (dup) {
+      setFormBusy(false);
+      const statusText = dup.status === "approved" ? "อนุมัติแล้ว" : "รออนุมัติ";
+      const typeText = LEAVE_TYPE_LABEL[dup.type as LeaveType] ?? "ลา";
+      setFormMsg(
+        `ไม่สามารถยื่นใบลาซ้ำได้ — มีใบ${typeText} ช่วง ${fmtDateRange(dup.date_from, dup.date_to)} (${statusText}) อยู่ในระบบแล้ว`,
+      );
+      return;
+    }
     const r = await apiLeave({
       code: identity.code,
       from: fFrom,

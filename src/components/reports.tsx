@@ -57,6 +57,7 @@ import {
   fetchApprovedLeavesForDate,
   fetchPendingLeaves,
   fetchStudentLeaves,
+  findOverlappingLeaves,
   LEAVE_TYPE_LABEL,
   type LeaveItem,
   type LeaveType,
@@ -340,6 +341,8 @@ export default function ReportsPage() {
   const [rangeBusy, setRangeBusy] = useState(false);
   const [rangeNotice, setRangeNotice] = useState("");
   const [rangeSortBy, setRangeSortBy] = useState<"number" | "code" | "name">("number");
+  const [rangeOnlyRisk, setRangeOnlyRisk] = useState(false);
+  const [rangeCopied, setRangeCopied] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -363,6 +366,8 @@ export default function ReportsPage() {
   useEffect(() => {
     setRangeRows(null);
     setRangeNotice("");
+    setRangeOnlyRisk(false);
+    setRangeCopied(false);
   }, [group]);
 
   const sortedRangeRows = useMemo(() => {
@@ -384,6 +389,42 @@ export default function ReportsPage() {
       return a.name.localeCompare(b.name, "th");
     });
   }, [rangeRows, rangeSortBy]);
+
+  const getRangeAttendPct = (r: RangeSummaryRow) => {
+    if (!r.days) return 0;
+    const lateDeduction = Math.floor(r.late / 3);
+    const attended = Math.max(0, r.present + r.late + r.activity - lateDeduction);
+    return Math.round((attended / r.days) * 100);
+  };
+
+  const atRiskRangeRows = useMemo(() => {
+    const base = sortedRangeRows ?? rangeRows ?? [];
+    return base
+      .filter((r) => r.days > 0 && getRangeAttendPct(r) < 80)
+      .sort((a, b) => getRangeAttendPct(a) - getRangeAttendPct(b));
+  }, [sortedRangeRows, rangeRows]);
+
+  const copyAtRiskRangeToLine = async () => {
+    if (atRiskRangeRows.length === 0) return;
+    const lines = [
+      `⚠️ แจ้งเตือนนักเรียนมาเรียนต่ำกว่าเกณฑ์ 80% — ${group}`,
+      `ช่วงวันที่: ${formatThaiDateRange(rangeFrom, rangeTo)} (ทั้งหมด ${atRiskRangeRows.length} คน)`,
+      ...atRiskRangeRows.map((r, idx) => {
+        const pct = getRangeAttendPct(r);
+        return `${idx + 1}. เลขที่ ${r.number || "-"} ${r.name} (${r.code}) — มาเรียน ${pct}% (ขาด ${r.absent}, ลา ${r.leave ?? 0}, สาย ${r.late})`;
+      }),
+      "",
+      "📌 กรุณาติดตามการเข้าเรียนเพื่อป้องกันปัญหาหมดสิทธิ์สอบครับ",
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      setRangeCopied(true);
+      setRangeNotice(`✓ คัดลอกรายชื่อกลุ่มเสี่ยง ${atRiskRangeRows.length} คน สำหรับส่ง LINE แล้ว`);
+      setTimeout(() => setRangeCopied(false), 2500);
+    } catch {
+      setRangeNotice("ไม่สามารถคัดลอกอัตโนมัติได้ — กรุณาอนุญาตการใช้คลิปบอร์ด");
+    }
+  };
 
   /* ---------- สรุปรายบุคคล (Individual Summary) ---------- */
   const [individualStudentCode, setIndividualStudentCode] = useState<string>("");
@@ -890,6 +931,24 @@ export default function ReportsPage() {
       setLeaveNotice("ลาอื่นๆ กรุณาระบุเหตุผล");
       return;
     }
+
+    const localDup = leaves.find(
+      (l) =>
+        l.studentCode === st.code &&
+        l.status !== "rejected" &&
+        l.dateFrom <= fTo &&
+        l.dateTo >= fFrom,
+    );
+    const dbDups = dbLeaves ? await findOverlappingLeaves(st.code, fFrom, fTo) : [];
+    const dup = localDup ?? dbDups[0];
+    if (dup) {
+      const statusText = dup.status === "approved" ? "อนุมัติแล้ว" : "รออนุมัติ";
+      setLeaveNotice(
+        `ไม่สามารถบันทึกใบลาซ้ำได้ — ${st.name} มี${LEAVE_TYPE_LABEL[dup.type]}ช่วง ${formatThaiDateRange(dup.dateFrom, dup.dateTo)} (${statusText}) อยู่ในระบบแล้ว`,
+      );
+      return;
+    }
+
     const base = {
       studentCode: st.code,
       studentName: st.name,
@@ -1085,15 +1144,29 @@ export default function ReportsPage() {
         await deleteAttendanceRecord(existingRec.id);
       }
 
-      // สร้างใบลาประเภทลาป่วยสถานะ approved ทันที
-      await createLeave({
-        studentCode,
-        dateFrom: date,
-        dateTo: date,
-        type: "sick",
-        reason: "ครูบันทึกแทน (ลาป่วย)",
-        status: "approved",
-      });
+      // ตรวจใบลาซ้ำในวันเดียวกันก่อนสร้าง เพื่อไม่ให้เกิดใบลาซ้อน 2 ใบ
+      const overlaps = await findOverlappingLeaves(studentCode, date, date);
+      const hasApproved = overlaps.some((l) => l.status === "approved");
+      const pendingOverlap = overlaps.find((l) => l.status === "pending");
+
+      if (!hasApproved) {
+        if (pendingOverlap) {
+          const ok = await decideLeave(pendingOverlap.id, "approved");
+          if (ok) {
+            setLeaves((prev) => prev.filter((x) => x.id !== pendingOverlap.id));
+          }
+        } else {
+          // สร้างใบลาประเภทลาป่วยสถานะ approved ทันที
+          await createLeave({
+            studentCode,
+            dateFrom: date,
+            dateTo: date,
+            type: "sick",
+            reason: "ครูบันทึกแทน (ลาป่วย)",
+            status: "approved",
+          });
+        }
+      }
 
       try {
         playSuccessChime();
@@ -1924,9 +1997,47 @@ export default function ReportsPage() {
             ) : null}
             {rangeRows && rangeRows.length > 0 ? (
               <>
+                {atRiskRangeRows.length > 0 ? (
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#f5c2c2] bg-[#fef6f6] px-3 py-2 text-[13px]">
+                    <span className="font-bold text-[#c62828]">
+                      ⚠️ กลุ่มเสี่ยงมาเรียนต่ำกว่าเกณฑ์ 80%: {atRiskRangeRows.length} คน
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setRangeOnlyRisk((v) => !v)}
+                        className={cn(
+                          "rounded-md border px-2.5 py-1 text-[12px] font-bold transition-colors",
+                          rangeOnlyRisk
+                            ? "border-[#16233a] bg-[#16233a] text-white"
+                            : "border-[#e6b3b3] bg-white text-[#c62828] hover:bg-[#fdecec]",
+                        )}
+                      >
+                        {rangeOnlyRisk
+                          ? `แสดงทุกคน (${rangeRows.length})`
+                          : `ดูเฉพาะกลุ่มเสี่ยง (${atRiskRangeRows.length})`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void copyAtRiskRangeToLine()}
+                        className="rounded-md bg-[#10b981] px-2.5 py-1 text-[12px] font-bold text-white shadow-2xs hover:bg-[#059669]"
+                      >
+                        {rangeCopied ? "✓ คัดลอกแล้ว" : "📋 คัดลอกรายชื่อส่ง LINE"}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
                 <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[12.5px] text-[#5b6b82]">
-                    พบข้อมูลทั้งหมด <strong>{rangeRows.length}</strong> คน
+                    {rangeOnlyRisk ? (
+                      <>
+                        แสดงเฉพาะกลุ่มเสี่ยง <strong>{atRiskRangeRows.length}</strong> จาก {rangeRows.length} คน
+                      </>
+                    ) : (
+                      <>
+                        พบข้อมูลทั้งหมด <strong>{rangeRows.length}</strong> คน
+                      </>
+                    )}
                   </span>
                   <div className="flex items-center gap-1.5 text-[12.5px]">
                     <span className="font-medium text-[#5b6b82]">เรียงตาม:</span>
@@ -2008,7 +2119,7 @@ export default function ReportsPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {(sortedRangeRows ?? rangeRows).map((r, i) => {
+                    {(rangeOnlyRisk ? atRiskRangeRows : (sortedRangeRows ?? rangeRows)).map((r, i) => {
                       const lateDeduction = Math.floor(r.late / 3);
                       const effectiveAbs = r.absent + lateDeduction;
                       const attended = Math.max(0, r.present + r.late + r.activity - lateDeduction);
@@ -2045,7 +2156,20 @@ export default function ReportsPage() {
                           </td>
                           <td className="px-2.5 py-1.5 text-center font-semibold text-[#2474c6]">{r.leave ?? 0}</td>
                           <td className="px-2.5 py-1.5 text-center text-[#5b6b82]">{r.days}</td>
-                          <td className="px-2.5 py-1.5 text-center font-bold text-[#16233a]">{pctAttend}%</td>
+                          <td
+                            className={cn(
+                              "px-2.5 py-1.5 text-center font-bold",
+                              r.days === 0
+                                ? "text-[#5b6b82]"
+                                : pctAttend < 80
+                                  ? "text-[#c62828]"
+                                  : pctAttend < 85
+                                    ? "text-[#d97706]"
+                                    : "text-[#1e8e3e]",
+                            )}
+                          >
+                            {pctAttend}%
+                          </td>
                           <td className="px-2.5 py-1.5 text-center font-bold text-[#1a5da3]">{score}/10</td>
                           <td className="px-2.5 py-1.5 text-center">
                             <button
